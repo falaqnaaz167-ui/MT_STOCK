@@ -14,22 +14,21 @@
 <div id="app">
   <header>
     <a class="brand" href="#home">MT STOCK</a>
-    <nav class="topnav" aria-label="Main">
-      <a href="#home" data-nav="home">Home</a><a href="#stock" data-nav="stock">Stock Register</a><a href="#add" data-nav="add">Add Entry</a><a href="#reports" data-nav="reports">Summary &amp; Totals</a><a href="#notes" data-nav="notes">My Notes</a><a href="#trash" data-nav="trash">Deleted Records</a>
-    </nav>
+    <button type="button" id="pendingChip" hidden></button>
     <button class="avatar" id="avatar" aria-label="Profile menu">MT</button>
     <div class="menu card" id="menu" hidden>
       <div class="who"><span class="avatar">MT</span><span><b>Mohammed Taqi</b><small>Administrator · data on this device</small></span></div>
-      <a href="#trash">Deleted Records</a><a href="#settings">Backup &amp; Settings</a><button id="logout">Logout</button>
+      <button id="mProfile">Profile</button><button id="mSettings">Settings</button><button id="mBackup">Backup Data</button><button id="mRestore">Restore Data</button><button id="mHelp">Help</button><button id="logout">Logout</button>
     </div>
   </header>
   <main id="view"></main>
   <nav class="bottomnav" aria-label="Main">
-    <a href="#home" data-nav="home" data-icon="home">Home</a><a href="#stock" data-nav="stock" data-icon="stock">Stock</a><a href="#add" data-nav="add" data-icon="add">Add Entry</a><a href="#reports" data-nav="reports" data-icon="reports">Reports</a><a href="#notes" data-nav="notes" data-icon="notes">Notes</a>
+    <a href="#home" data-nav="home" data-icon="home">Home</a><a href="#stock" data-nav="stock" data-icon="stock">Stock</a><a href="#reports" data-nav="reports" data-icon="reports">Reports</a><a href="#notes" data-nav="notes" data-icon="notes">Notes</a>
   </nav>
 </div>
 <div id="lock" hidden></div>
 <div id="toast" role="status" hidden></div>
+<div id="hint" role="status" hidden></div>
 <noscript>MT STOCK needs JavaScript.</noscript>
 <script src="core.js"></script>
 <script src="db.js"></script>

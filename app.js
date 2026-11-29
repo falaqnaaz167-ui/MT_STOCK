@@ -3,7 +3,7 @@
   'use strict';
   const C = Core, F = C.fmt;
   let S = null, L = null;           // data + ledger
-  const ui = { phoneView: 'table', details: false, regMonth: null, stockSearch: '', entrySearch: '', entryLimit: 50, tab: 'daily', date: C.localISO(), month: C.localISO().slice(0, 7), year: +C.localISO().slice(0, 4), repQ: '', qFrom: '', qTo: '', qSearch: '', trashSearch: '', noteSearch: '', lastDate: null };
+  const ui = { phoneView: 'cards', details: true, totals: false, mm: C.localISO().slice(5, 7), yy: C.localISO().slice(0, 4), cardDate: '', cardQ: '', regMonth: null, stockSearch: '', entrySearch: '', entryLimit: 50, tab: 'daily', date: C.localISO(), month: C.localISO().slice(0, 7), year: +C.localISO().slice(0, 4), repQ: '', qFrom: '', qTo: '', qSearch: '', trashSearch: '', noteSearch: '', lastDate: null };
   const channel = 'BroadcastChannel' in window ? new BroadcastChannel('mtstock') : null;
   const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -16,6 +16,8 @@
   };
   const icon = n => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
 
+  const remember = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+  try { if (localStorage.getItem('mtstock-view') === 'table') ui.phoneView = 'table'; } catch (_) {}
   /* ---------- helpers ---------- */
   const qById = id => S.qualities.find(q => q.id === id);
   /* The list contains "Bc" twice: a small list-position tag tells identical names apart. */
@@ -107,237 +109,499 @@
     const remind = dirty && (!last || (dirty > last && Date.now() - last > 7 * 864e5));
     const period = (title, when, x, a, b) => `<div class="card period"><h2>${title}</h2><p>${when}</p><div class="pair"><div class="stat"><div class="label">${a} IN</div><div class="value">${F(x.in)}</div></div><div class="stat"><div class="label">${b} OUT</div><div class="value out">${F(x.out)}</div></div></div></div>`;
     const quick = (href, ic, title, sub) => `<a class="card quick" href="${href}"><span class="qicon">${icon(ic)}</span><span><b>${title}</b><small>${sub}</small></span></a>`;
-    return `<div class="pagehead"><div><h1>Dashboard</h1><p class="muted">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p></div><a class="btn" href="#add">${icon('add')} Add Entry</a></div>
+    return `<div class="pagehead"><div><h1>Dashboard</h1><p class="muted">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p></div><a class="btn" href="#stock">${icon('stock')} Open Stock Table</a></div>
     ${remind ? `<div class="notice">${last ? 'Your last backup was ' + stamp(last) + '.' : 'You have not made a backup yet.'} <a href="#settings">Back up now</a></div>` : ''}
     <div class="hero stats"><div class="stat"><div class="label">Total available stock</div><div class="value">${bal(available)}</div><div class="sub">All qualities, now</div></div>
     <div class="stat side"><div class="label">Active qualities</div><div class="value">${active}</div><div class="sub">with stock on hand, of ${S.qualities.length}</div></div></div>
     <div class="grid periods">${period('Today', C.showDate(today), d, "Today's", "Today's")}${period('This month', monthName(m), mo, 'Monthly', 'Monthly')}${period('This year', 'Year ' + y, yr, 'Annual', 'Annual')}</div>
-    <div class="grid quicks">${quick('#stock', 'stock', 'Stock', 'All qualities and balances')}${quick('#reports', 'reports', 'Summary &amp; Totals', 'Daily, monthly, annual')}${quick('#notes', 'notes', 'My Notes', 'Write and search notes')}${quick('#settings', 'edit', 'Backup &amp; Settings', 'Keep your data safe')}</div>`;
+    <div class="grid quicks">${quick('#stock', 'stock', 'Stock Table', 'Enter IN and OUT')}${quick('#reports', 'reports', 'Summary &amp; Totals', 'Daily, monthly, annual')}${quick('#notes', 'notes', 'My Notes', 'Write and search notes')}${quick('#settings', 'edit', 'Backup &amp; Settings', 'Keep your data safe')}</div>`;
   }
 
-  /* ---------- Master register (desktop) and quality cards (mobile) ---------- */
-  function registerData(filter) {
-    const dates = [...new Set(S.entries.map(e => e.date))].sort();
-    const shown = dates.filter(d => !filter || d.startsWith(filter));
-    const maps = S.qualities.map(q => { const l = L.get(q.id); return { q, l, i: 0, bal: l.start, seen: l.start !== 0 }; });
-    const rows = []; let k = 0;
-    for (const date of dates) {
-      const cells = maps.map(m => {
-        let r = null;
-        if (m.l.rows[m.i] && m.l.rows[m.i].date === date) { r = m.l.rows[m.i++]; m.bal = r.closing; m.seen = true; }
-        return { q: m.q, in: r ? r.in : 0, out: r ? r.out : 0, bal: m.seen ? m.bal : null, moved: !!r };
-      });
-      if (date === shown[k]) { rows.push({ date, cells }); k++; }
+  /* ---------- Pending changes (draft) ----------
+     Typing never touches saved records. It is held here, written to this device on every keystroke,
+     and becomes real only through SAVE CHANGES. */
+  const DRAFT_KEY = 'mtstock-draft';
+  const emptyDraft = () => ({ at: 0, cells: {}, dates: [] });
+  let draftS = emptyDraft(), draftTimer = null, draftWarned = false, saveBusy = false;
+
+  const savedList = key => { const [d, q] = key.split('|'); return S.entries.filter(e => e.date === d && e.qualityId === q); };
+  const savedState = key => C.cellState(savedList(key));
+  const fieldText = (state, f) => f === 'remarks' ? state.remarks : state[f] ? C.plain(state[f]) : '';
+  /* value of a cell including pending typing; an unfinished/invalid sum keeps the saved figure */
+  function cellValue(key, base) {
+    const d = draftS.cells[key], v = { in: base.in, out: base.out, remarks: base.remarks, bad: false };
+    if (!d) return v;
+    for (const f of ['in', 'out']) if (d[f] !== undefined) { const r = C.calc(d[f]); if (r.error) v.bad = true; else v[f] = r.value; }
+    if (d.remarks !== undefined) v.remarks = d.remarks;
+    return v;
+  }
+  function effectiveEntries() {
+    const keys = new Set(Object.keys(draftS.cells));
+    if (!keys.size) return S.entries;
+    const grouped = new Map([...keys].map(k => [k, []]));
+    const rest = S.entries.filter(e => { const g = grouped.get(e.date + '|' + e.qualityId); if (g) g.push(e); return !g; });
+    for (const [key, list] of grouped) {
+      const [date, qualityId] = key.split('|'), v = cellValue(key, C.cellState(list));
+      if (v.in || v.out) rest.push({ id: 'draft:' + key, date, qualityId, inQty: v.in, outQty: v.out, remarks: v.remarks, createdAt: 0 });
     }
-    return { dates, rows };
+    return rest;
   }
-  function regFilter() {
-    const dates = [...new Set(S.entries.map(e => e.date))].sort();
-    const months = [...new Set(dates.map(d => d.slice(0, 7)))], years = [...new Set(dates.map(d => d.slice(0, 4)))];
-    let f = ui.regMonth;
-    if (f === null) f = dates.length > 200 ? years[years.length - 1] : '';
-    if (f && !months.includes(f) && !years.includes(f)) f = '';
-    return { f, months, years };
+  const savedDates = () => new Set((S.meta.dates || []).concat(S.entries.map(e => e.date)));
+  const tableDates = () => [...new Set([...savedDates(), ...draftS.dates, ...Object.keys(draftS.cells).map(k => k.slice(0, 10))])].sort();
+  const newDates = () => { const have = savedDates(); return draftS.dates.filter(d => !have.has(d)); };
+  const pendingCount = () => Object.keys(draftS.cells).length + newDates().length;
+  const invalidKeys = () => Object.keys(draftS.cells).filter(k => ['in', 'out'].some(f => draftS.cells[k][f] !== undefined && C.calc(draftS.cells[k][f]).error));
+
+  function writeDraft(now) {
+    draftS.at = Date.now();
+    let local = true;
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draftS)); } catch (_) { local = false; }   // immediate copy
+    clearTimeout(draftTimer);
+    const store = () => DB.setMeta('draft', JSON.parse(JSON.stringify(draftS))).then(() => { if (channel) channel.postMessage('draft'); }).catch(e => {
+      if (!local && !draftWarned) { draftWarned = true; alertBox('Draft could not be stored', 'This device could not keep a copy of your unsaved typing (' + e.message + '). Keep the app open and press SAVE CHANGES now.'); }
+    });
+    if (now) return store();
+    draftTimer = setTimeout(store, 200);
   }
+  function loadDraft() {
+    let local = null;
+    try { local = JSON.parse(localStorage.getItem(DRAFT_KEY)); } catch (_) {}
+    const stored = S.meta.draft;
+    const pick = [local, stored].filter(d => d && d.cells && Array.isArray(d.dates)).sort((a, b) => b.at - a.at)[0];
+    draftS = emptyDraft();
+    if (!pick) return;
+    draftS.at = pick.at;
+    draftS.dates = pick.dates.filter(C.validDate);
+    for (const [k, v] of Object.entries(pick.cells)) {
+      const [d, q] = k.split('|');
+      if (C.validDate(d) && qById(q) && v && typeof v.was === 'string') draftS.cells[k] = v;
+    }
+  }
+  function setField(key, field, text) {
+    const base = savedState(key), d = draftS.cells[key] || { was: base.sig };
+    const same = field === 'remarks' ? text.trim() === base.remarks : text.trim() === fieldText(base, field);
+    if (same) delete d[field]; else d[field] = text;
+    if (d.in === undefined && d.out === undefined && d.remarks === undefined) delete draftS.cells[key];
+    else draftS.cells[key] = d;
+    writeDraft();
+  }
+  async function clearDraft() { draftS = emptyDraft(); await writeDraft(true); }
+
+  async function saveChanges() {
+    if (saveBusy || !pendingCount()) return;
+    if (document.activeElement && document.activeElement.dataset.cell) document.activeElement.blur();
+    const bad = invalidKeys();
+    if (bad.length) {
+      await alertBox('Nothing saved yet', `Correct the highlighted cell${bad.length > 1 ? 's' : ''} first (${bad.length}). First: ${qLabel(qById(bad[0].split('|')[1]))} on ${C.showDate(bad[0].slice(0, 10))}.`);
+      return goToCell(bad[0], 'in');
+    }
+    const build = () => Object.keys(draftS.cells).map(key => {
+      const [date, qualityId] = key.split('|'), v = cellValue(key, savedState(key));
+      return { date, qualityId, inQty: v.in, outQty: v.out, remarks: v.remarks, was: draftS.cells[key].was };
+    });
+    const emptied = build().filter(c => !c.inQty && !c.outQty && savedList(c.date + '|' + c.qualityId).length);
+    if (emptied.length && !await dialog({ title: 'Some saved entries were emptied', ok: 'Save', danger: true, body: `<p>${emptied.length} saved entr${emptied.length > 1 ? 'ies' : 'y'} now ${emptied.length > 1 ? 'have' : 'has'} no IN or OUT. The original will move to Deleted Records:</p><ul>${emptied.map(c => `<li>${esc(qLabel(qById(c.qualityId)))} · ${C.showDate(c.date)}</li>`).join('')}</ul>` })) return;
+    saveBusy = true; paintStatus();
+    clearTimeout(draftTimer);
+    try {
+      const count = pendingCount();
+      let at;
+      try { at = await DB.saveBatch(build(), newDates(), false); }
+      catch (e) {
+        if (!e.conflicts) throw e;
+        await reload();
+        const list = e.conflicts.map(c => { const s = savedState(c.date + '|' + c.qualityId); return `<li>${esc(qLabel(qById(c.qualityId)))} ${C.showDate(c.date)}: saved now IN ${F(s.in)} / OUT ${F(s.out)}; yours IN ${F(c.inQty)} / OUT ${F(c.outQty)}</li>`; }).join('');
+        if (!await dialog({ title: 'Saved data changed', ok: 'Save my values', danger: true, body: `<p>These cells were changed (another window, delete or restore) after you started typing:</p><ul>${list}</ul>` })) return;
+        at = await DB.saveBatch(build(), newDates(), true);
+      }
+      draftS = emptyDraft(); draftS.at = at;
+      try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draftS)); } catch (_) {}
+      await changed();
+      render();
+      toast(`Saved successfully. ${count} change${count > 1 ? 's' : ''} stored.`);
+    } catch (e) {
+      writeDraft();
+      if (e.userError) alertBox('Nothing was saved', e.message + ' Your pending changes are kept.'); else showError(e);
+    } finally { saveBusy = false; paintStatus(); }
+  }
+  async function discardChanges() {
+    const n = pendingCount(); if (!n) return;
+    if (!await dialog({ title: 'Discard unsaved changes?', ok: 'Discard', danger: true, body: `<p>${n} unsaved change${n > 1 ? 's' : ''} will be thrown away. Saved records are not affected.</p>` })) return;
+    await clearDraft(); render(); toast('Unsaved changes discarded.');
+  }
+
+  /* ---------- single saved entries (quality history, day list) ---------- */
+  function entryRow(e, withQuality = true, withDate = false) {
+    return `<li><div class="einfo">${withDate ? `<b>${C.showDate(e.date)}</b> ` : ''}${withQuality ? `<a href="#quality/${e.qualityId}" class="qname">${qHtml(qById(e.qualityId))}</a>` : ''}<span class="io">IN <b>${F(e.inQty)}</b></span><span class="io">OUT <b>${F(e.outQty)}</b></span>${e.remarks ? `<div class="remarks">${esc(e.remarks)}</div>` : ''}</div>
+      <div class="eact"><button class="btn small light" data-edit="${e.id}">${icon('edit')} Edit in table</button><button class="btn small danger-light" data-del="${e.id}">${icon('trash')} Delete</button></div></li>`;
+  }
+
+  /* ---------- Delete from the table ---------- */
+  async function deleteCells(keys, heading) {
+    const saved = S.entries.filter(e => keys.includes(e.date + '|' + e.qualityId));
+    const typed = keys.filter(k => draftS.cells[k]);
+    if (!saved.length && !typed.length) return alertBox('Nothing to delete', 'This cell has no stock entry.');
+    const facts = saved.map(e => entryFacts(e, qLabel(qById(e.qualityId)))).join('<hr>');
+    if (!await dialog({ title: heading, ok: 'Delete', danger: true, body: saved.length ? `${facts}<p>${saved.length > 1 ? 'These entries' : 'This entry'} (IN and OUT) will move to Deleted Records.${typed.length ? ' Unsaved typing here is also removed.' : ''}</p>` : '<p>This is unsaved typing only. It will be removed.</p>' })) return;
+    try {
+      const ids = saved.map(e => e.id);
+      if (ids.length) await DB.deleteEntries(ids);
+      for (const k of typed) delete draftS.cells[k];
+      await writeDraft(true); await changed(); render();
+      if (ids.length) toast('Entry deleted.', 'Undo Delete', async () => {
+        try { await DB.restoreEntries(ids); await changed(); render(); toast('Deletion undone. Original entry restored.'); } catch (e) { showError(e); }
+      }); else toast('Unsaved entry removed.');
+    } catch (e) { showError(e); }
+  }
+
+  /* ---------- Master Stock Table ---------- */
+  let selected = null;               // {date, qid, field}
+  const TOTAL = 'all';
+  const periodRange = () => {
+    if (ui.mm === '00') return [ui.yy + '-01-01', ui.yy + '-12-31'];
+    return [`${ui.yy}-${ui.mm}-01`, `${ui.yy}-${ui.mm}-${String(C.lastDay(+ui.yy, +ui.mm)).padStart(2, '0')}`];
+  };
+  const periodName = () => ui.mm === '00' ? 'Year ' + ui.yy : monthName(`${ui.yy}-${ui.mm}`);
+  const shownDates = () => { const [a, b] = periodRange(); return tableDates().filter(d => d >= a && d <= b); };
+
+  /* every figure on screen, from saved data + pending typing */
+  function model() {
+    const entries = effectiveEntries(), E = C.ledger(S.qualities, entries), [from, to] = periodRange(), dates = shownDates();
+    const rows = new Map(dates.map(d => [d, new Map()]));
+    const colTotals = new Map(), dayTotals = new Map(dates.map(d => [d, { in: 0, out: 0, bal: 0 }]));
+    for (const q of S.qualities) {
+      const l = E.get(q.id); let i = 0, bal = l.start, seen = l.start !== 0;
+      for (const date of dates) {
+        let r = null;
+        while (i < l.rows.length && l.rows[i].date <= date) { if (l.rows[i].date === date) r = l.rows[i]; bal = l.rows[i].closing; seen = true; i++; }
+        rows.get(date).set(q.id, { in: r ? r.in : 0, out: r ? r.out : 0, bal: seen ? bal : null, moved: !!r });
+        const t = dayTotals.get(date); t.in += r ? r.in : 0; t.out += r ? r.out : 0; t.bal += bal;
+      }
+      colTotals.set(q.id, C.period(E, q.id, from, to));
+    }
+    const cards = C.totals([...colTotals.values()]);
+    return { E, entries, dates, rows, colTotals, dayTotals, cards };
+  }
+
+  function inputHtml(date, qid, f, label) {
+    const key = date + '|' + qid, d = draftS.cells[key], typed = d && d[f] !== undefined;
+    const base = savedState(key), value = typed ? d[f] : fieldText(base, f);
+    const cls = 'cell' + (typed ? ' dirty' : '') + (typed && C.calc(d[f]).error ? ' invalid' : '');
+    return `<input class="${cls}" data-cell="${key}|${f}" value="${esc(value)}" inputmode="text" enterkeyhint="next" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="–" size="${Math.max(4, value.length)}" aria-label="${esc(label)} ${f.toUpperCase()} ${C.showDate(date)}">`;
+  }
+  const balHtml = v => v === null ? '<span class="dash">–</span>' : bal(v);
+
+  function tableHtml(m) {
+    const full = ui.details, tot = ui.totals;
+    const qth = q => `<th${full ? ' colspan="3"' : ''} class="qhead" data-qcol="${q.id}"><a href="#quality/${q.id}" title="Open ${esc(qLabel(q))} history">${qHtml(q)}</a></th>`;
+    const addBtn = '<button type="button" class="adddate" data-adddate>+ ADD DATE</button>';
+    const head = `<tr><th class="datecol"${full ? ' rowspan="2"' : ''}><span class="dh">Date</span>${addBtn}</th>${S.qualities.map(qth).join('')}${tot ? `<th${full ? ' colspan="3"' : ''} class="qhead totcol">TOTAL ALL</th>` : ''}</tr>
+      ${full ? `<tr>${S.qualities.map(() => '<th class="sub qs">IN</th><th class="sub">OUT</th><th class="sub">BALANCE</th>').join('')}${tot ? '<th class="sub qs">IN</th><th class="sub">OUT</th><th class="sub">BALANCE</th>' : ''}</tr>` : ''}`;
+    const body = m.dates.map(date => {
+      const cells = S.qualities.map(q => {
+        const c = m.rows.get(date).get(q.id), k = date + '|' + q.id;
+        const balance = `<td class="balcell${c.moved ? '' : ' carried'}" data-bal="${k}"${full ? '' : ' tabindex="0"'}>${balHtml(c.bal)}</td>`;
+        return full ? `<td class="qs in">${inputHtml(date, q.id, 'in', qLabel(q))}</td><td class="in">${inputHtml(date, q.id, 'out', qLabel(q))}</td>${balance}` : balance;
+      }).join('');
+      const t = m.dayTotals.get(date);
+      const totals = !tot ? '' : (full ? `<td class="qs totcol" data-day-in="${date}">${num(t.in)}</td><td class="totcol" data-day-out="${date}">${num(t.out)}</td>` : '') + `<td class="balcell totcol" data-day-bal="${date}">${bal(t.bal)}</td>`;
+      const isNew = !savedDates().has(date);
+      return `<tr data-row="${date}"><th class="datecol" scope="row"><button type="button" class="datebtn" data-datemenu="${date}" title="Date options">${C.showDate(date)}</button>${isNew ? '<span class="newtag">new</span>' : ''}</th>${cells}${totals}</tr>`;
+    }).join('');
+    const sumCells = x => (full ? `<td class="qs" data-sum="in|${x}"></td><td data-sum="out|${x}"></td>` : '') + `<td class="balcell" data-sum="bal|${x}"></td>`;
+    const span = (S.qualities.length + (tot ? 1 : 0)) * (full ? 3 : 1);
+    const foot = `<tr class="addrow"><th class="datecol">${addBtn}</th><td colspan="${span}"><span>${m.dates.length ? '' : 'No date rows for this period. Press + ADD DATE, then type straight into the table.'}</span></td></tr>
+      ${tot ? `<tr class="totrow"><th class="datecol">TOTAL</th>${S.qualities.map(q => sumCells(q.id)).join('')}${sumCells(TOTAL)}</tr>` : ''}`;
+    return `<table><thead>${head}</thead><tbody>${body}</tbody><tfoot>${foot}</tfoot></table>`;
+  }
+
+  function cardEntryHtml(m) {
+    const dates = m.dates;
+    if (!dates.includes(ui.cardDate)) ui.cardDate = dates[dates.length - 1] || '';
+    const bar = `<div class="datebar"><label>Date<select id="cardDate"${dates.length ? '' : ' disabled'}>${dates.length ? dates.slice().reverse().map(d => `<option value="${d}"${d === ui.cardDate ? ' selected' : ''}>${C.showDate(d)}</option>`).join('') : '<option>No dates yet</option>'}</select></label><button type="button" class="btn adddate-big" data-adddate>+ ADD DATE</button></div>`;
+    if (!ui.cardDate) return bar + '<div class="empty">Press + ADD DATE, then type IN and OUT on the quality cards.</div>';
+    return `${bar}<div class="two"><label>Quality<select id="cardQ">${qOptions(ui.cardQ, 'All qualities')}</select></label><label>Search<input type="search" id="cardSearch" placeholder="Quality name" value="${esc(ui.stockSearch)}"></label></div>
+      <div class="rowbtns"><button type="button" class="btn light small" data-datemenu="${ui.cardDate}">Date options</button></div><div class="grid cards" id="cards">${cardsHtml(m)}</div>`;
+  }
+  function cardsHtml(m) {
+    const date = ui.cardDate, term = ui.stockSearch.trim().toLowerCase();
+    const list = S.qualities.filter(q => (!ui.cardQ || q.id === ui.cardQ) && qLabel(q).toLowerCase().includes(term));
+    return list.map(q => {
+      const c = m.rows.get(date).get(q.id), k = date + '|' + q.id;
+      const fields = ui.details ? `<label>IN${inputHtml(date, q.id, 'in', qLabel(q))}</label><label>OUT${inputHtml(date, q.id, 'out', qLabel(q))}</label>` : '';
+      return `<div class="card ecard${ui.details ? '' : ' simple'}"><div class="ehead"><h3>${qHtml(q)}</h3><a href="#quality/${q.id}">History</a></div><div class="efields">${fields}<div class="ebal"><span>BALANCE</span><b data-bal="${k}">${bal(c.bal === null ? 0 : c.bal)}</b></div></div></div>`;
+    }).join('') || '<div class="empty">No quality matches.</div>';
+  }
+
+  const phoneCards = () => mq.matches && ui.phoneView === 'cards';
+  const viewSwitch = () => `<div class="viewswitch" role="group" aria-label="View">${['cards', 'table'].map(v => `<button type="button" data-view="${v}" aria-pressed="${ui.phoneView === v}">${v === 'table' ? 'Table view' : 'Card view'}</button>`).join('')}</div>`;
+
   function pageStock() {
-    const phone = mq.matches;
-    if (phone && ui.phoneView === 'cards') return pageCards();
-    const { f, months, years } = regFilter();
-    const { rows, dates } = registerData(f);
-    const full = ui.details;
-    const qth = q => `<th${full ? ' colspan="3"' : ''} class="qhead" data-qcol="${q.id}"><a href="#quality/${q.id}" title="Open ${esc(qLabel(q))} details">${qHtml(q)}</a></th>`;
-    const head = `<tr><th class="datecol"${full ? ' rowspan="2"' : ''}>Date</th>${S.qualities.map(qth).join('')}</tr>${full ? `<tr>${S.qualities.map(() => '<th class="sub qs">IN</th><th class="sub">OUT</th><th class="sub">BAL</th>').join('')}</tr>` : ''}`;
-    const body = rows.map(r => `<tr><th class="datecol" scope="row">${regDate(r.date).slice(0, 6)}<span class="yr"> ${r.date.slice(0, 4)}</span></th>${r.cells.map(c => {
-      const open = c.moved ? ` data-day="${r.date}|${c.q.id}" tabindex="0"` : '';
-      const balance = `class="balcell${c.moved ? '' : ' carried'}"`, value = c.bal === null ? '<span class="dash">–</span>' : bal(c.bal);
-      return full ? `<td class="qs"${open}>${num(c.in)}</td><td${open}>${num(c.out)}</td><td ${balance}>${value}</td>` : `<td ${balance}${open}>${value}</td>`;
-    }).join('')}</tr>`).join('');
-    const showSel = `<label>Show <select id="regMonth"><option value="">All dates</option>${years.slice().reverse().map(y => `<option value="${y}"${y === f ? ' selected' : ''}>Year ${y}</option>`).join('')}${months.slice().reverse().map(m => `<option value="${m}"${m === f ? ' selected' : ''}>${monthName(m)}</option>`).join('')}</select></label>`;
-    const jumpSel = `<label>Go to quality <select id="regJump">${qOptions('', 'Select…')}</select></label>`;
-    const addBtn = `<a class="btn" href="#add">${icon('add')} Add date / entry</a>`;
-    const moreBtns = `<button class="btn light" data-regx="xlsx">Excel</button><button class="btn light" data-regx="pdf">PDF</button><a class="btn light" href="#trash">${icon('trash')} Deleted Records (${S.trash.length})</a>`;
-    const top = phone ? `${viewSwitch()}<div class="rowbtns">${detailsBtn()}</div><div class="phonefilters">${showSel}${jumpSel}</div>`
-      : `<div class="toolbar">${detailsBtn()}${addBtn}${showSel}${jumpSel}<span class="spacer"></span>${moreBtns}</div>`;
-    return `<div class="pagehead"><div><h1>Master Stock Register</h1><p class="muted">${full ? 'Showing IN, OUT and balance.' : 'Showing closing balances.'} ${phone ? 'Tap' : 'Click'} a ${full ? 'highlighted day’s IN or OUT figure' : 'bold balance'} to view, edit or delete its entries.</p></div></div>
-    ${top}
-    ${rows.length ? `<div class="register ${full ? 'full' : 'compact'}" id="register"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>
-    <p class="muted small-text">Bold balances changed on that date; lighter ones are carried forward. Monthly and annual totals are on the <a href="#reports">Stock Summary &amp; Totals</a> page.</p>`
-      : `<div class="register empty-reg ${full ? 'full' : 'compact'}"><table><thead>${head}</thead></table></div><div class="empty">${dates.length ? 'No dates in this period.' : 'No stock entries yet. Use “Add date / entry” to begin. If you already have stock on hand, first set each quality’s starting stock in <a href="#settings">Settings</a>.'}</div>`}${phone ? `<div class="rowbtns">${addBtn}${moreBtns}</div>` : ''}`;
+    const m = model();
+    const thisYear = +C.localISO().slice(0, 4);
+    const ys = tableDates().map(d => +d.slice(0, 4)).concat(thisYear, +ui.yy);
+    const years = []; for (let y = Math.max(...ys); y >= Math.min(...ys, thisYear - 5); y--) years.push(y);
+    const months = `<option value="00"${ui.mm === '00' ? ' selected' : ''}>Whole year</option>` + Array.from({ length: 12 }, (_, i) => { const v = String(i + 1).padStart(2, '0'); return `<option value="${v}"${v === ui.mm ? ' selected' : ''}>${new Date(2000, i, 1).toLocaleDateString('en-GB', { month: 'long' })}</option>`; }).join('');
+    const tool = (attrs, ic, label, tag = 'button') => `<${tag} class="tool" ${attrs}>${icon(ic)}<span>${label}</span></${tag}>`;
+    const card = (id, ic, title, note) => `<div class="card sumcard"><span class="qicon">${icon(ic)}</span><div><div class="label">${title}</div><div class="value" id="${id}"></div><small>${note}</small></div></div>`;
+    return `<div class="titlebar"><h1>MT STOCK – Stock Management System</h1><div class="monthsel"><select id="selMonth" aria-label="Month">${months}</select><select id="selYear" aria-label="Year">${years.map(y => `<option${y === +ui.yy ? ' selected' : ''}>${y}</option>`).join('')}</select></div></div>
+    <div class="toolbar tools" role="toolbar">
+      ${tool('type="button" id="toolCalc"', 'calc', 'Calculator')}
+      ${tool(`type="button" id="detailsBtn" aria-pressed="${ui.details}"`, 'stock', (ui.details ? 'HIDE' : 'SHOW') + ' IN / OUT DETAILS')}
+      ${tool('href="#reports"', 'reports', 'Reports', 'a')}${tool('href="#home"', 'home', 'Summary', 'a')}
+      ${tool('href="#trash"', 'trash', `Deleted Records (${S.trash.length})`, 'a')}${tool('href="#notes"', 'notes', 'My Notes', 'a')}
+    </div>
+    <div class="savebar" id="savebar"><span id="saveStatus" role="status"></span><span class="spacer"></span><button type="button" class="btn light" id="discardBtn">Discard Changes</button><button type="button" class="btn savebtn" id="saveBtn">SAVE CHANGES</button></div>
+    <div id="negWarn" class="notice bad" hidden></div>
+    ${mq.matches ? viewSwitch() : ''}
+    ${phoneCards() ? cardEntryHtml(m) : `<div class="register ${ui.details ? 'full' : 'compact'}" id="register">${tableHtml(m)}</div>`}
+    <div class="cellbar" id="cellbar"><span id="cellName">Tap a cell to select it.</span><button type="button" class="btn small light" id="remarkBtn" disabled>Remarks</button><button type="button" class="btn small danger-light" id="delBtn" disabled>${icon('trash')} Delete Entry</button></div>
+    <h2 class="cardtitle">${periodName()}</h2>
+    <div class="grid sumcards">${card('cTotal', 'stock', 'Total Stock', 'Opening stock + Total IN')}${card('cIn', 'add', 'Total IN', 'Received in this period')}${card('cOut', 'reports', 'Total OUT', 'Issued in this period')}${card('cBal', 'home', 'Available Balance', 'Total Stock − Total OUT')}</div>
+    <div class="rowbtns"><button type="button" class="btn light" id="totalsBtn" aria-pressed="${ui.totals}">${ui.totals ? 'Hide' : 'Show'} totals in table</button><span class="spacer"></span><button type="button" class="btn light" data-regx="xlsx">Export Excel</button><button type="button" class="btn light" data-regx="pdf">Export PDF</button></div>`;
   }
-  const viewSwitch = () => `<div class="viewswitch" role="group" aria-label="View">${['table', 'cards'].map(v => `<button type="button" data-view="${v}" aria-pressed="${ui.phoneView === v}">${v === 'table' ? 'Table view' : 'Card view'}</button>`).join('')}</div>`;
+
+  function paintStatus() {
+    const bar = $('#savebar');
+    const n = S ? pendingCount() : 0;
+    document.body.classList.toggle('has-pending', n > 0);
+    const chip = $('#pendingChip');
+    chip.hidden = !n || !!bar; chip.textContent = `${n} unsaved – review`;
+    if (!bar) return;
+    bar.classList.toggle('pending', n > 0);
+    const bad = invalidKeys().length;
+    $('#saveStatus').textContent = saveBusy ? 'Saving…' : n ? `● Unsaved changes: ${n}${bad ? ` (${bad} need correction)` : ''}` : 'All changes saved';
+    $('#saveBtn').disabled = !n || saveBusy; $('#discardBtn').disabled = !n || saveBusy;
+  }
+  /* update every calculated figure without redrawing the table, so the cursor never moves */
+  function paintFigures() {
+    const m = model();
+    $$('[data-bal]').forEach(el => {
+      const [d, q] = el.dataset.bal.split('|'), c = m.rows.get(d) && m.rows.get(d).get(q);
+      if (!c) return;
+      el.innerHTML = phoneCards() ? bal(c.bal === null ? 0 : c.bal) : balHtml(c.bal);
+      el.classList.toggle('carried', !c.moved);
+      el.classList.toggle('changed', !!draftS.cells[el.dataset.bal]);
+    });
+    for (const [d, t] of m.dayTotals) for (const k of ['in', 'out', 'bal']) { const el = $(`[data-day-${k}="${d}"]`); if (el) el.innerHTML = k === 'bal' ? bal(t.bal) : num(t[k]); }
+    $$('[data-sum]').forEach(el => {
+      const [k, q] = el.dataset.sum.split('|'), x = q === TOTAL ? m.cards : m.colTotals.get(q);
+      el.innerHTML = k === 'bal' ? bal(x.closing) : F(x[k]);
+    });
+    const c = m.cards;
+    if ($('#cTotal')) { $('#cTotal').innerHTML = bal(c.opening + c.in); $('#cIn').textContent = F(c.in); $('#cOut').textContent = F(c.out); $('#cBal').innerHTML = bal(c.closing); }
+    const warn = $('#negWarn');
+    if (warn) {
+      const n = S.settings.allowNegative ? null : C.findNegative(S.qualities, S.entries, S.qualities, m.entries);
+      warn.hidden = !n;
+      if (n) warn.textContent = `Check: ${qLabel(n.quality)} would be ${F(n.balance)} on ${C.showDate(n.date)}. SAVE CHANGES will not work until this is corrected.`;
+    }
+    paintStatus();
+  }
+  function paintSelection() {
+    if (!$('#cellbar')) return;
+    $$('.sel').forEach(el => el.classList.remove('sel'));
+    const ok = !!selected;
+    $('#remarkBtn').disabled = !ok; $('#delBtn').disabled = !ok;
+    if (!ok) { $('#cellName').textContent = 'Tap a cell to select it.'; return; }
+    const key = selected.date + '|' + selected.qid, v = cellValue(key, savedState(key));
+    $('#cellName').innerHTML = `Selected: <b>${esc(qLabel(qById(selected.qid)))}</b> · ${C.showDate(selected.date)}${v.remarks ? ` · <i>${esc(v.remarks.slice(0, 60))}</i>` : ''}`;
+    const el = $(`[data-cell="${key}|${selected.field}"]`);
+    if (el) el.closest('td,label').classList.add('sel');
+  }
+  function select(key, field) { const [date, qid] = key.split('|'); selected = { date, qid, field }; paintSelection(); }
+
+  function goToCell(key, field = 'in') {
+    const [date, qid] = key.split('|');
+    ui.yy = date.slice(0, 4); if (ui.mm !== '00') ui.mm = date.slice(5, 7);
+    ui.details = true; ui.cardDate = date; ui.cardQ = ''; ui.stockSearch = '';
+    selected = { date, qid, field };
+    const show = () => {
+      render();
+      const el = $(`[data-cell="${key}|${field}"]`);
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+    };
+    if (parseHash().name === 'stock') show(); else { pendingFocus = show; location.hash = '#stock'; }
+  }
+  let pendingFocus = null;
+
+  function addDate() {
+    const today = C.localISO();
+    dialog({
+      title: 'Add Date', ok: 'Add row', body: `<label>Choose a date<input type="date" id="newDate" min="2000-01-01" max="${today}" value="${today}"></label>`,
+      validate: d => {
+        const v = $('#newDate', d).value;
+        if (!C.validDate(v)) throw new Error('Choose a valid date.');
+        if (v > today) throw new Error('The date cannot be in the future.');
+        return v;
+      }
+    }).then(date => {
+      if (!date) return;
+      const existed = tableDates().includes(date);
+      if (!existed) { draftS.dates.push(date); writeDraft(); }
+      ui.yy = date.slice(0, 4); if (ui.mm !== '00') ui.mm = date.slice(5, 7);
+      ui.cardDate = date; ui.details = true;
+      render();
+      const row = $(`[data-row="${date}"]`);
+      if (row) row.scrollIntoView({ block: 'nearest' });
+      const first = $(`[data-cell^="${date}|"]`);
+      if (first && !mq.matches) first.focus({ preventScroll: true });
+      toast(existed ? `${C.showDate(date)} is already in the table.` : `Row ${C.showDate(date)} added. Type in the cells, then SAVE CHANGES.`);
+    });
+  }
+  async function dateMenu(date) {
+    const keys = [...new Set(S.entries.filter(e => e.date === date).map(e => e.date + '|' + e.qualityId).concat(Object.keys(draftS.cells).filter(k => k.startsWith(date))))];
+    const body = keys.length
+      ? `<p>${keys.length} quality entr${keys.length > 1 ? 'ies' : 'y'} on this date. Deleting moves saved entries to Deleted Records.</p>`
+      : '<p>This date row is empty.</p>';
+    if (!await dialog({ title: 'Date ' + C.showDate(date), ok: keys.length ? 'Delete all entries on this date…' : 'Remove empty row', cancel: 'Close', danger: true, body })) return;
+    if (keys.length) return deleteCells(keys, `Delete all entries on ${C.showDate(date)}?`);
+    draftS.dates = draftS.dates.filter(d => d !== date);
+    try { await writeDraft(true); await DB.removeDate(date); await changed(); render(); toast('Empty row removed.'); } catch (e) { showError(e); }
+  }
+  async function editRemarks() {
+    if (!selected) return;
+    const key = selected.date + '|' + selected.qid, v = cellValue(key, savedState(key));
+    const ok = await dialog({ title: 'Remarks', ok: 'Keep', body: `<p>${esc(qLabel(qById(selected.qid)))} · ${C.showDate(selected.date)}</p><label>Remarks (optional)<textarea id="rem" rows="4">${esc(v.remarks)}</textarea></label><p class="muted small-text">Stored when you press SAVE CHANGES. A remark needs an IN or OUT quantity.</p>`, validate: d => { setField(key, 'remarks', $('#rem', d).value); } });
+    if (ok) { paintFigures(); paintSelection(); }
+  }
+
   function toggleDetails() {
-    const box = $('.register');
+    const box = $('#register');
     let keep = null;
-    if (box && box.scrollLeft > 5) {   // stay on the same quality after the table changes width
+    if (box && box.scrollLeft > 5) {
       const edge = box.scrollLeft + $('.datecol', box).offsetWidth;
-      keep = ($$('[data-qcol]', box).find(th => th.offsetLeft + th.offsetWidth > edge + 5) || {}).dataset;
-      keep = keep && keep.qcol;
+      const th = $$('[data-qcol]', box).find(t => t.offsetLeft + t.offsetWidth > edge + 5);
+      keep = th && th.dataset.qcol;
     }
     ui.details = !ui.details; render();
-    if (keep && $('.register')) $('.register').scrollLeft = $(`[data-qcol="${keep}"]`).offsetLeft - $('.register .datecol').offsetWidth;
+    if (keep && $('#register')) scrollToQuality(keep);
     $('#detailsBtn').focus({ preventScroll: true });
   }
-  function bindStock() {
-    $('#detailsBtn').onclick = toggleDetails;
-    $$('[data-view]').forEach(b => b.onclick = () => { ui.phoneView = b.dataset.view; render(); });
-    if ($('#cardSearch')) {
-      $('#qPick').onchange = e => { if (e.target.value) location.hash = '#quality/' + e.target.value; };
-      const s = $('#cardSearch');
-      s.oninput = () => { ui.stockSearch = s.value; $('#cards').innerHTML = cardsHtml(); };
-      return;
-    }
-    $('#regMonth').onchange = e => { ui.regMonth = e.target.value; render(); };
-    $('#regJump').onchange = e => {
-      const th = $(`[data-qcol="${e.target.value}"]`), box = $('.register');
-      if (th) box.scrollLeft = th.offsetLeft - $('.datecol', box).offsetWidth;
-    };
-    $$('[data-regx]').forEach(b => b.onclick = () => exportRegister(b.dataset.regx));
-    const box = $('#register');
-    if (box) {
-      box.scrollTop = box.scrollHeight;   // newest dates in view
-      const act = e => { const td = e.target.closest('[data-day]'); if (td) dayDialog(...td.dataset.day.split('|')); };
-      box.onclick = act; box.onkeydown = e => { if (e.key === 'Enter') act(e); };
-    }
+  const scrollToQuality = qid => { const box = $('#register'), th = $(`[data-qcol="${qid}"]`); if (box && th) box.scrollLeft = th.offsetLeft - $('thead .datecol', box).offsetWidth; };
+
+  function toolCalculator() {
+    const target = selected && $(`[data-cell="${selected.date}|${selected.qid}|${selected.field}"]`);
+    if (target) openCalculator(target, `${qLabel(qById(selected.qid))} ${selected.field.toUpperCase()}, ${C.showDate(selected.date)}`);
+    else openCalculator(null, 'no cell selected');
   }
+
+  function bindStock() {
+    const view = $('#view');
+    $('#selMonth').onchange = e => { ui.mm = e.target.value; selected = null; render(); };
+    $('#selYear').onchange = e => { ui.yy = e.target.value; selected = null; render(); };
+    $('#detailsBtn').onclick = toggleDetails;
+    $('#totalsBtn').onclick = () => { ui.totals = !ui.totals; render(); };
+    $('#toolCalc').addEventListener('pointerdown', e => e.preventDefault());   // keep the cell selected
+    $('#toolCalc').onclick = toolCalculator;
+    $('#saveBtn').onclick = saveChanges;
+    $('#discardBtn').onclick = discardChanges;
+    $('#remarkBtn').onclick = editRemarks;
+    $('#delBtn').onclick = () => selected && deleteCells([selected.date + '|' + selected.qid], 'Delete this entry?');
+    $$('[data-view]').forEach(b => b.onclick = () => { ui.phoneView = b.dataset.view; remember('mtstock-view', ui.phoneView); render(); });
+    $$('[data-regx]').forEach(b => b.onclick = () => exportRegister(b.dataset.regx));
+
+    view.addEventListener('click', e => {
+      if (e.target.closest('[data-adddate]')) return addDate();
+      const dm = e.target.closest('[data-datemenu]'); if (dm) return dateMenu(dm.dataset.datemenu);
+      const cb = e.target.closest('td[data-bal]');
+      if (cb) { if (!ui.details) goToCell(cb.dataset.bal, 'in'); else select(cb.dataset.bal, 'in'); }
+    });
+    view.addEventListener('keydown', e => {
+      const cb = e.target.closest('td[data-bal]');
+      if (cb && e.key === 'Enter' && !ui.details) goToCell(cb.dataset.bal, 'in');
+    });
+    view.addEventListener('focusin', e => {
+      const t = e.target; if (!t.dataset.cell) return;
+      const [d, q, f] = t.dataset.cell.split('|'); select(d + '|' + q, f);
+      if (!mq.matches) t.select();
+      /* keep the cell clear of the fixed Date column and headings */
+      const box = t.closest('#register'); if (!box) return;
+      const b = box.getBoundingClientRect(), r = t.getBoundingClientRect(), left = b.left + $('thead .datecol', box).offsetWidth, top = b.top + $('thead', box).offsetHeight, bottom = b.bottom - $('tfoot', box).offsetHeight - 4;
+      if (r.left < left) box.scrollLeft -= left - r.left + 4; else if (r.right > b.right - 4) box.scrollLeft += r.right - b.right + 20;
+      if (r.top < top) box.scrollTop -= top - r.top + 4; else if (r.bottom > bottom) box.scrollTop += r.bottom - bottom + 4;
+    });
+    view.addEventListener('input', e => {
+      const t = e.target;
+      if (t.id === 'cardSearch') { ui.stockSearch = t.value; $('#cards').innerHTML = cardsHtml(model()); return paintSelection(); }
+      if (!t.dataset.cell) return;
+      const [d, q, f] = t.dataset.cell.split('|'), key = d + '|' + q;
+      setField(key, f, t.value);
+      const typed = draftS.cells[key] && draftS.cells[key][f] !== undefined, r = C.calc(t.value);
+      t.classList.toggle('dirty', !!typed); t.classList.toggle('invalid', !!r.error);
+      t.size = Math.max(4, t.value.length);
+      showHint(t, r);
+      paintFigures();
+    });
+    /* leaving a cell turns a sum such as 25*4 into its answer */
+    view.addEventListener('focusout', e => {
+      const t = e.target; if (!t.dataset.cell) return;
+      const r = C.calc(t.value);
+      if (!r.error && r.isExpr) {
+        const [d, q, f] = t.dataset.cell.split('|');
+        t.value = r.value ? C.plain(r.value) : '0';
+        setField(d + '|' + q, f, t.value);
+        if (r.rounded) toast('Answer rounded to 3 decimals: ' + F(r.value));
+        paintFigures();
+      }
+      showHint(null);
+    });
+    view.addEventListener('keydown', e => {
+      const t = e.target; if (!t.dataset.cell) return;
+      const [d, q, f] = t.dataset.cell.split('|');
+      const move = key => { const el = $(`[data-cell="${key}"]`); if (el) el.focus(); else t.blur(); return !!el; };
+      const dates = shownDates(), row = dates.indexOf(d);
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        if (phoneCards()) { const all = $$('[data-cell]'), n = all[all.indexOf(t) + (e.shiftKey ? -1 : 1)]; if (n) n.focus(); else t.blur(); }
+        else move(`${dates[row + (e.shiftKey ? -1 : 1)]}|${q}|${f}`);
+      } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !phoneCards()) { e.preventDefault(); const nd = dates[row + (e.key === 'ArrowDown' ? 1 : -1)]; if (nd) move(`${nd}|${q}|${f}`); }
+      else if ((e.key === 'ArrowLeft' && t.selectionStart === 0 && t.selectionEnd === 0) || (e.key === 'ArrowRight' && t.selectionStart === t.value.length)) {
+        const all = $$('[data-cell]', t.closest('tr') || view), n = all[all.indexOf(t) + (e.key === 'ArrowRight' ? 1 : -1)];
+        if (n) { e.preventDefault(); n.focus(); }
+      } else if (e.key === 'Escape') {
+        e.preventDefault(); const base = savedState(d + '|' + q); t.value = fieldText(base, f); t.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    if ($('#cardDate')) {
+      $('#cardDate').onchange = e => { ui.cardDate = e.target.value; selected = null; render(); };
+      if ($('#cardQ')) $('#cardQ').onchange = e => { ui.cardQ = e.target.value; $('#cards').innerHTML = cardsHtml(model()); paintFigures(); };
+    }
+    const box = $('#register');
+    if (box) box.scrollTop = box.scrollHeight;
+    paintFigures(); paintSelection();
+  }
+  function showHint(input, r) {
+    const h = $('#hint');
+    if (!input || (!r.error && !r.isExpr)) { h.hidden = true; return; }
+    h.textContent = r.error ? r.error : '= ' + F(r.value) + (r.rounded ? ' (rounded)' : '');
+    h.className = r.error ? 'bad' : '';
+    h.hidden = false;
+    const b = input.getBoundingClientRect();
+    h.style.left = Math.max(6, Math.min(b.left, innerWidth - h.offsetWidth - 6)) + 'px';
+    h.style.top = (b.top > 110 ? b.top - h.offsetHeight - 4 : b.bottom + 4) + 'px';
+  }
+
   function exportRegister(kind) {
-    const { f } = regFilter(), { rows } = registerData(f);
-    if (!rows.length) return alertBox('Nothing to export', 'There are no dates in this view.');
+    const keepYear = ui.yy, [from, to] = periodRange();
+    const dates = [...savedDates()].filter(d => d >= from && d <= to).sort();
+    if (!dates.length) return alertBox('Nothing to export', 'There are no saved date rows in ' + periodName() + '.');
     const full = ui.details, per = kind === 'pdf' ? (full ? 6 : 14) : S.qualities.length, sheets = [];
-    const val = v => v === null ? '-' : { n: v };
+    const data = S.qualities.map(q => { const l = L.get(q.id); return dates.map(date => { let b = l.start, seen = l.start !== 0, hit = null; for (const r of l.rows) { if (r.date > date) break; b = r.closing; seen = true; if (r.date === date) hit = r; } return { in: hit ? hit.in : 0, out: hit ? hit.out : 0, bal: seen ? b : null }; }); });
     for (let s = 0; s < S.qualities.length; s += per) {
       const qs = S.qualities.slice(s, s + per);
       sheets.push({
-        name: 'Stock Register', title: 'Master Stock Register', subtitle: `${f ? (f.length === 4 ? 'Year ' + f : monthName(f)) : 'All dates'}  |  ${full ? 'IN, OUT and balance' : 'Closing balances'}  |  Created ${stamp(Date.now())}`,
-        head: full ? [['Date', ...qs.flatMap(q => [qLabel(q), '', ''])], ['', ...qs.flatMap(() => ['IN', 'OUT', 'BAL'])]] : [['Date', ...qs.map(qLabel)]],
+        name: 'Stock Register', title: 'Master Stock Register', subtitle: `${periodName()}  |  ${full ? 'IN, OUT and balance' : 'Closing balances'}  |  Saved records  |  Created ${stamp(Date.now())}`,
+        head: full ? [['Date', ...qs.flatMap(q => [qLabel(q), '', ''])], ['', ...qs.flatMap(() => ['IN', 'OUT', 'BALANCE'])]] : [['Date', ...qs.map(qLabel)]],
         merges: full ? [[0, 0, 1, 0], ...qs.map((_, i) => [0, 1 + i * 3, 0, 3 + i * 3])] : [],
-        rows: rows.map(r => [regDate(r.date), ...r.cells.slice(s, s + per).flatMap(c => full ? [c.in ? { n: c.in } : '-', c.out ? { n: c.out } : '-', val(c.bal)] : [val(c.bal)])]),
+        rows: dates.map((d, j) => [C.showDate(d), ...qs.flatMap((_, i) => { const c = data[s + i][j], b = c.bal === null ? '-' : { n: c.bal }; return full ? [c.in ? { n: c.in } : '-', c.out ? { n: c.out } : '-', b] : [b]; })]),
         widths: [12, ...qs.flatMap(() => full ? [11, 11, 12] : [11])]
       });
     }
-    exportSheets(kind, sheets, `MT-STOCK_register_${ui.details ? 'details' : 'balances'}_${f || 'all'}_${fileStamp()}`);
-  }
-  function dayDialog(date, qid) {
-    const q = qById(qid), list = S.entries.filter(e => e.date === date && e.qualityId === qid).sort((a, b) => a.createdAt - b.createdAt);
-    const d = L.get(qid).rows.find(r => r.date === date);
-    const p = dialog({ title: `${qLabel(q)} – ${C.showDate(date)}`, ok: 'Close', cancel: null, body: `<p>Opening ${F(d.opening)} + IN ${F(d.in)} − OUT ${F(d.out)} = <b>Balance ${F(d.closing)}</b></p><ul class="entries">${list.map(e => entryRow(e, false)).join('')}</ul>` });
-    const dlg = $$('dialog').pop();
-    dlg.addEventListener('click', e => { if (e.target.closest('[data-edit],[data-del]')) $('form', dlg).requestSubmit(); }, true);
-    return p;
-  }
-  function entryRow(e, withQuality = true, withDate = false) {
-    return `<li><div class="einfo">${withDate ? `<b>${C.showDate(e.date)}</b> ` : ''}${withQuality ? `<a href="#quality/${e.qualityId}" class="qname">${qHtml(qById(e.qualityId))}</a>` : ''}<span class="io">IN <b>${F(e.inQty)}</b></span><span class="io">OUT <b>${F(e.outQty)}</b></span>${e.remarks ? `<div class="remarks">${esc(e.remarks)}</div>` : ''}</div>
-      <div class="eact"><button class="btn small light" data-edit="${e.id}">${icon('edit')} Edit</button><button class="btn small danger-light" data-del="${e.id}">${icon('trash')} Delete</button></div></li>`;
-  }
-  function cardsHtml() {
-    const t = ui.stockSearch.trim().toLowerCase();
-    const list = S.qualities.filter(q => qLabel(q).toLowerCase().includes(t));
-    return list.map(q => {
-      const p = C.period(L, q.id, '0000-00-00', '9999-99-99');
-      if (!ui.details) return `<a class="card qcard simple" href="#quality/${q.id}"><h3>${qHtml(q)}</h3><div class="only"><span>BALANCE</span><b>${bal(p.closing)}</b></div></a>`;
-      return `<a class="card qcard" href="#quality/${q.id}"><h3>${qHtml(q)}</h3><div class="trio"><div><span>IN</span><b>${F(p.in)}</b></div><div><span>OUT</span><b>${F(p.out)}</b></div><div class="b"><span>BALANCE</span><b>${bal(p.closing)}</b></div></div></a>`;
-    }).join('') || '<div class="empty">No quality matches your search.</div>';
-  }
-  function pageCards() {
-    return `<div class="pagehead"><div><h1>Stock</h1><p class="muted">Tap a quality to see its history.${ui.details ? ' IN and OUT are all-time totals.' : ''}</p></div></div>
-    ${viewSwitch()}<div class="rowbtns">${detailsBtn()}</div>
-    <select id="qPick" aria-label="Select quality">${qOptions('', 'Select a quality…')}</select>
-    <input type="search" id="cardSearch" placeholder="Search quality…" aria-label="Search quality" value="${esc(ui.stockSearch)}">
-    <div class="rowbtns"><a class="btn light" href="#trash">${icon('trash')} Deleted Records (${S.trash.length})</a></div>
-    <div class="grid cards" id="cards">${cardsHtml()}</div>`;
-  }
-
-  /* ---------- Entry form ---------- */
-  let editing = null;
-  const qtyField = (id, name, value) => `<div class="qty"><label for="${id}">${name} quantity</label><div class="calcrow"><input type="text" inputmode="text" id="${id}" placeholder="0" value="${value}" autocapitalize="off" spellcheck="false"><button type="button" class="btn light calcbtn" data-calc="${id}" aria-label="Open calculator for ${name}">${icon('calc')}</button></div><output id="${id}Result" class="result" for="${id}"></output></div>`;
-  function pageAdd(params) {
-    const id = params.get('id');
-    editing = id ? S.entries.find(e => e.id === id) || null : null;
-    const e = editing, today = C.localISO();
-    const val = v => v ? C.plain(v) : '';
-    return `<div class="pagehead"><div><h1>${e ? 'Edit Entry' : 'Add Stock Entry'}</h1></div></div>
-    <div class="split"><form class="card form" id="entryForm" novalidate autocomplete="off">
-      <label>Date<input type="date" id="fDate" min="2000-01-01" max="${today}" value="${e ? e.date : esc(ui.lastDate || today)}" required></label>
-      <label>Quality<select id="fQ">${qOptions(e ? e.qualityId : params.get('q') || '', 'Select quality…')}</select></label>
-      <div class="two">${qtyField('fIn', 'IN', e ? val(e.inQty) : '')}${qtyField('fOut', 'OUT', e ? val(e.outQty) : '')}</div>
-      <p class="muted small-text hint">You can type a sum, for example 25*4, 100/2 or 100+50-20.</p>
-      <div class="preview" id="preview" aria-live="polite"></div>
-      <label>Remarks (optional)<textarea id="fRem" rows="2">${e ? esc(e.remarks) : ''}</textarea></label>
-      <p class="error" id="formError" role="alert"></p>
-      <div class="actions"><button class="btn big" type="submit">${e ? 'Save changes' : 'Save entry'}</button>${e ? '<button type="button" class="btn light big" id="cancelEdit">Cancel</button>' : ''}</div>
-    </form>
-    <section class="card"><h2>Entries</h2><input type="search" id="entrySearch" placeholder="Search quality, date (DD-MM-YYYY), quantity or remarks" aria-label="Search entries" value="${esc(ui.entrySearch)}"><div id="entryList">${entryListHtml()}</div></section></div>`;
-  }
-  function entryListHtml() {
-    const words = ui.entrySearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const list = S.entries.filter(e => {
-      const hay = [qLabel(qById(e.qualityId)), C.showDate(e.date), C.plain(e.inQty), C.plain(e.outQty), F(e.inQty), F(e.outQty), e.remarks].join(' ').toLowerCase();
-      return words.every(w => hay.includes(w));
-    }).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
-    if (!list.length) return `<div class="empty">${S.entries.length ? 'No entries match.' : 'No entries yet.'}</div>`;
-    return `<p class="muted small-text">${list.length} entr${list.length === 1 ? 'y' : 'ies'}</p><ul class="entries">${list.slice(0, ui.entryLimit).map(e => entryRow(e, true, true)).join('')}</ul>${list.length > ui.entryLimit ? '<button class="btn light" id="more">Show more</button>' : ''}`;
-  }
-  const qtyValue = sel => { const r = C.calc($(sel).value); return r.error ? null : r.value; };
-  function showResults() {
-    for (const id of ['fIn', 'fOut']) {
-      const input = $('#' + id), r = C.calc(input.value), out = $('#' + id + 'Result');
-      input.classList.toggle('invalid', !!r.error);
-      out.className = 'result' + (r.error ? ' error' : '');
-      out.textContent = r.error ? r.error : r.isExpr ? '= ' + F(r.value) + (r.rounded ? ' (rounded to 3 decimals)' : '') : '';
-    }
-  }
-  function readForm() {
-    return { date: $('#fDate').value, qualityId: $('#fQ').value, inQty: qtyValue('#fIn'), outQty: qtyValue('#fOut'), remarks: $('#fRem').value };
-  }
-  function updatePreview() {
-    const box = $('#preview'); if (!box) return;
-    const d = readForm();
-    showResults();
-    if (!d.qualityId) { box.innerHTML = 'Select a quality to see its balance.'; return; }
-    const q = qById(d.qualityId), current = C.balanceAt(L, q.id);
-    let html = `<div>Current balance of <b>${qHtml(q)}</b>: <b class="bignum">${bal(current)}</b></div>`;
-    if (d.inQty === null || d.outQty === null) html += '<div class="error">Correct the highlighted quantity to continue.</div>';
-    else if (C.validDate(d.date)) {
-      html += `<div class="saveas">Will be saved: <b>IN ${F(d.inQty)}</b> · <b>OUT ${F(d.outQty)}</b></div>`;
-      const rest = S.entries.filter(e => !editing || e.id !== editing.id);
-      const next = rest.concat({ qualityId: q.id, date: d.date, inQty: d.inQty, outQty: d.outQty });
-      const NL = C.ledger(S.qualities, next);
-      const p = C.period(NL, q.id, d.date, d.date);
-      html += `<div class="calc">On ${C.showDate(d.date)} after saving:<br>Opening ${F(p.opening)} + IN ${F(p.in)} − OUT ${F(p.out)} = <b>${bal(p.closing)}</b></div><div>New current balance: <b>${bal(C.balanceAt(NL, q.id))}</b></div>`;
-      const n = C.findNegative(S.qualities, S.entries, S.qualities, next);
-      if (n) html += `<div class="warn">${esc(qLabel(n.quality))} would be ${F(n.balance)} on ${C.showDate(n.date)}. ${S.settings.allowNegative ? 'Negative stock is currently allowed.' : 'This cannot be saved.'}</div>`;
-    }
-    box.innerHTML = html;
-  }
-  function bindAdd() {
-    const form = $('#entryForm');
-    form.oninput = updatePreview; form.onchange = updatePreview;
-    updatePreview();
-    $$('[data-calc]', form).forEach(b => b.onclick = () => openCalculator($('#' + b.dataset.calc), b.dataset.calc === 'fIn' ? 'IN' : 'OUT'));
-    let saving = false;
-    form.onsubmit = async ev => {
-      ev.preventDefault();
-      if (saving) return;
-      const d = readForm(), err = $('#formError'); err.textContent = '';
-      if (d.inQty === null || d.outQty === null) { err.textContent = 'Correct the highlighted quantity.'; return; }
-      saving = true;
-      try {
-        await DB.saveEntry(d, editing && editing.id, editing && editing.updatedAt);
-        await changed();
-        const label = qLabel(qById(d.qualityId));
-        if (editing) { editing = null; toast('Changes saved. Balances recalculated.'); goBack('#add'); }
-        else {
-          ui.lastDate = d.date === C.localISO() ? null : d.date;
-          for (const s of ['#fIn', '#fOut', '#fRem', '#fQ']) $(s).value = '';
-          updatePreview(); $('#entryList').innerHTML = entryListHtml();
-          toast(`Saved ${label} on ${C.showDate(d.date)}. Balance now ${F(C.balanceAt(L, d.qualityId))}.`);
-        }
-      } catch (e) { if (e.userError) err.textContent = e.message; else showError(e); }
-      finally { saving = false; }
-    };
-    if ($('#cancelEdit')) $('#cancelEdit').onclick = () => goBack('#add');
-    const s = $('#entrySearch');
-    s.oninput = () => { ui.entrySearch = s.value; ui.entryLimit = 50; $('#entryList').innerHTML = entryListHtml(); };
-    $('#entryList').addEventListener('click', e => { if (e.target.id === 'more') { ui.entryLimit += 100; $('#entryList').innerHTML = entryListHtml(); } });
+    if (pendingCount()) setTimeout(() => toast('Exported saved records only. Unsaved changes are not in the file.', null, null, 7000), 100);
+    exportSheets(kind, sheets, `MT-STOCK_register_${full ? 'details' : 'balances'}_${ui.mm === '00' ? keepYear : keepYear + '-' + ui.mm}_${fileStamp()}`);
   }
 
   /* ---------- Calculator ---------- */
@@ -345,7 +609,7 @@
     const d = document.createElement('dialog');
     d.className = 'calculator';
     const key = (k, label, aria, cls = '') => `<button type="button" data-k="${k}"${aria ? ` aria-label="${aria}"` : ''} class="${cls}">${label}</button>`;
-    d.innerHTML = `<div class="calchead"><h2>Calculator – ${name}</h2><button type="button" class="calcclose" data-k="close" aria-label="Close">×</button></div>
+    d.innerHTML = `<div class="calchead"><h2>Calculator<small>${esc(name)}</small></h2><button type="button" class="calcclose" data-k="close" aria-label="Close">×</button></div>
       <div class="screen" aria-live="polite"><div class="expr"></div><div class="ans"></div></div>
       <div class="keys">${key('clear', 'Clear', '', 'fn')}${key('back', '⌫', 'Backspace', 'fn')}${key('÷', '÷', 'Divide', 'op')}${key('×', '×', 'Multiply', 'op')}
       ${['7', '8', '9'].map(n => key(n, n)).join('')}${key('−', '−', 'Subtract', 'op')}${['4', '5', '6'].map(n => key(n, n)).join('')}${key('+', '+', 'Add', 'op')}
@@ -353,7 +617,7 @@
       <button type="button" class="btn big use" data-k="use">Use Result</button>`;
     document.body.appendChild(d);
     const pretty = t => t.replace(/[*xX]/g, '×').replace(/\//g, '÷').replace(/-/g, '−');
-    let text = pretty(input.value.trim()), done = '';
+    let text = input ? pretty(input.value.trim()) : '', done = '';
     const draw = message => {
       const r = C.calc(text), ans = $('.ans', d);
       $('.expr', d).textContent = done || text || '0';
@@ -366,7 +630,11 @@
       if (k === 'use' || k === 'equals') {
         const r = C.calc(text);
         if (r.error) return draw(r.error);
-        if (k === 'use') { input.value = text ? C.plain(r.value) : ''; input.dispatchEvent(new Event('input', { bubbles: true })); return close(); }
+        if (k === 'use') {
+          if (!input) return draw('Select an IN or OUT cell in the table first.');
+          const value = text ? C.plain(r.value) : '';
+          close(); input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); return;
+        }
         done = (text || '0') + (r.rounded ? ' (rounded)' : ''); text = C.plain(r.value); return draw();
       }
       if (k === 'clear') text = '';
@@ -414,7 +682,7 @@
     if (!q) return '<div class="empty">Quality not found.</div>';
     const p = C.period(L, qid, '0000-00-00', '9999-99-99');
     const tile = (l, v, c = '') => `<div class="card stat ${c}"><div class="label">${l}</div><div class="value">${v}</div></div>`;
-    return `<div class="pagehead"><div><a href="#stock" class="backlink">${icon('back')} Stock</a><h1>${qHtml(q)}</h1></div><div class="rowbtns"><a class="btn" href="#add?q=${q.id}">${icon('add')} Add Entry</a><button class="btn light" id="rename">Rename</button></div></div>
+    return `<div class="pagehead"><div><a href="#stock" class="backlink">${icon('back')} Stock</a><h1>${qHtml(q)}</h1></div><div class="rowbtns"><button class="btn" id="enterInTable">Enter in table</button><button class="btn light" id="rename">Rename</button></div></div>
     <div class="grid three">${tile('Total IN', F(p.in))}${tile('Total OUT', F(p.out))}${tile('Available balance', bal(p.closing), 'main')}</div>
     ${p.opening ? `<p class="muted">Includes starting stock of ${F(p.opening)}: ${F(p.opening)} + ${F(p.in)} − ${F(p.out)} = ${F(p.closing)}</p>` : ''}
     <section class="card"><h2>Date-wise history</h2>
@@ -428,6 +696,11 @@
     for (const s of ['#qFrom', '#qTo', '#qSearch']) $(s).oninput = upd;
     $('#qClear').onclick = () => { ui.qFrom = ui.qTo = ui.qSearch = ''; render(); };
     $('#rename').onclick = () => editQuality(qid);
+    $('#enterInTable').onclick = () => {
+      ui.mm = C.localISO().slice(5, 7); ui.yy = C.localISO().slice(0, 4); ui.details = true;
+      pendingFocus = () => { render(); const last = shownDates().pop(); if (mq.matches) { ui.cardQ = qid; ui.cardDate = last || ''; render(); } else if (last) goToCell(last + '|' + qid); else scrollToQuality(qid); };
+      location.hash = '#stock';
+    };
     if ($('#detailsBtn')) $('#detailsBtn').onclick = () => { ui.details = !ui.details; const y = window.scrollY; render(); window.scrollTo(0, y); };
   }
   async function editQuality(qid) {
@@ -633,7 +906,7 @@
     return `<div class="pagehead"><div><h1>Backup &amp; Settings</h1></div></div>
     <div class="grid settings">
     <section class="card"><h2>Backup</h2><p>One file with all stock entries, deleted records, quality names, starting stock and notes. Keep copies <b>off this device</b> as well (pen drive, email or cloud drive).</p>
-      <p class="muted">Last backup created: ${S.meta.lastBackup ? stamp(S.meta.lastBackup) : 'never'}</p><button class="btn" id="doBackup">Export backup file</button></section>
+      <p class="muted">Unsaved table changes are not part of a backup; save them first. Last backup created: ${S.meta.lastBackup ? stamp(S.meta.lastBackup) : 'never'}</p><button class="btn" id="doBackup">Export backup file</button></section>
     <section class="card"><h2>Restore</h2><p>Load a backup file. It <b>replaces</b> the data now on this device. You will be asked to confirm.</p>
       <input type="file" id="restoreFile" accept=".json,application/json" hidden><button class="btn" id="doRestore">Import backup file…</button>
       ${c ? `<p class="muted">A safety copy of the data as it was before the last restore (${stamp(c.at)}) is kept on this device.</p><button class="btn light" id="undoRestore">Go back to safety copy</button>` : ''}</section>
@@ -667,15 +940,15 @@
         if (!await askPin('Restore backup')) return;
         const row = (l, a, n) => `<tr><th>${l}</th><td>${a}</td><td>${n}</td></tr>`;
         const when = new Date(b.exportedAt);
-        const ok = await dialog({ title: 'Replace current data?', ok: 'Replace my data', danger: true, body: `<p>Backup made: ${isNaN(when) ? 'unknown' : stamp(when.getTime())}</p><table class="compare"><tr><th></th><th>On this device now</th><th>In backup</th></tr>${row('Stock entries', S.entries.length, d.entries.length)}${row('Deleted records', S.trash.length, d.trash.length)}${row('Notes', S.notes.length, d.notes.length)}</table><p>Data now on this device will be replaced. A safety copy is kept so you can go back.</p>` });
+        const ok = await dialog({ title: 'Replace current data?', ok: 'Replace my data', danger: true, body: `${pendingCount() ? `<p class="warn"><b>${pendingCount()} unsaved change(s) in the table will also be discarded.</b> To keep them, cancel and press SAVE CHANGES first.</p>` : ''}<p>Backup made: ${isNaN(when) ? 'unknown' : stamp(when.getTime())}</p><table class="compare"><tr><th></th><th>On this device now</th><th>In backup</th></tr>${row('Stock entries', S.entries.length, d.entries.length)}${row('Deleted records', S.trash.length, d.trash.length)}${row('Notes', S.notes.length, d.notes.length)}</table><p>Data now on this device will be replaced. A safety copy is kept so you can go back.</p>` });
         if (!ok) return;
-        await DB.restoreBackup(d); await changed(); render(); toast('Backup restored successfully.');
+        clearTimeout(draftTimer); await DB.restoreBackup(d); resetDraft(); await changed(); render(); toast('Backup restored successfully.');
       } catch (e) { if (e.userError) alertBox('Restore failed', e.message); else showError(e); }
     };
     if ($('#undoRestore')) $('#undoRestore').onclick = async () => {
       if (!await askPin('Go back to safety copy')) return;
       if (!await dialog({ title: 'Go back to the safety copy?', ok: 'Go back', danger: true, body: '<p>Current data will be replaced by the safety copy. The current data becomes the new safety copy.</p>' })) return;
-      try { await DB.undoRestore(); await changed(); render(); toast('Safety copy restored.'); } catch (e) { showError(e); }
+      try { clearTimeout(draftTimer); await DB.undoRestore(); resetDraft(); await changed(); render(); toast('Safety copy restored.'); } catch (e) { showError(e); }
     };
     $('#allowNeg').onchange = async e => {
       const on = e.target.checked;
@@ -711,6 +984,20 @@
     })();
   }
 
+  function resetDraft() { draftS = emptyDraft(); draftS.at = Date.now(); remember(DRAFT_KEY, JSON.stringify(draftS)); }
+
+  /* ---------- Profile and help ---------- */
+  function showProfile() {
+    dialog({ title: 'Profile', ok: 'Close', cancel: null, body: `<div class="who"><span class="avatar">MT</span><span><b>Mohammed Taqi</b><br><span class="muted">Administrator</span></span></div><dl class="facts"><dt>Qualities</dt><dd>${S.qualities.length}</dd><dt>Saved entries</dt><dd>${S.entries.length}</dd><dt>Notes</dt><dd>${S.notes.length}</dd><dt>Last backup</dt><dd>${S.meta.lastBackup ? stamp(S.meta.lastBackup) : 'never'}</dd></dl><p class="muted small-text">Data is kept on this device.</p>` });
+  }
+  function showHelp() {
+    dialog({ title: 'Help', ok: 'Close', cancel: null, body: `<ol><li>Press <b>+ ADD DATE</b> and choose the date.</li><li>Type in the IN and OUT cells. Sums such as <b>25*4</b> or <b>100+50</b> work.</li><li>Balances update as you type. Opening + IN − OUT.</li><li>Press <b>SAVE CHANGES</b> once to save everything.</li></ol><p><b>Keys:</b> Tab moves across, Enter moves down, arrows move around, Esc puts back the saved value.</p><p><b>Delete:</b> select a cell, then Delete Entry. To remove a date row, tap the date.</p><p><b>Starting stock:</b> Settings → Qualities → Edit.</p><p><b>Backup:</b> use Backup Data often and keep the file off this device.</p>` });
+  }
+  const openSettingsAt = (selector, act) => {
+    const run = () => { const el = $(selector); if (el) { el.scrollIntoView({ block: 'center' }); if (act) el.click(); } };
+    if (parseHash().name === 'settings') run(); else { pendingFocus = () => { render(); run(); }; location.hash = '#settings'; }
+  };
+
   function showLock() {
     $('#app').hidden = true; $('#view').innerHTML = ''; $('#toast').hidden = true;
     $$('dialog').forEach(d => d.remove());
@@ -729,12 +1016,12 @@
   }
 
   /* ---------- router ---------- */
-  const PAGES = { home: [pageHome], stock: [pageStock, bindStock], add: [pageAdd, bindAdd], quality: [pageQuality, bindQuality], reports: [pageReports, bindReports], notes: [pageNotes, bindNotes], trash: [pageTrash, bindTrash], settings: [pageSettings, bindSettings] };
+  const PAGES = { home: [pageHome], stock: [pageStock, bindStock], quality: [pageQuality, bindQuality], reports: [pageReports, bindReports], notes: [pageNotes, bindNotes], trash: [pageTrash, bindTrash], settings: [pageSettings, bindSettings] };
   let navDepth = 0, lastQuality = null;
   const goBack = fallback => { if (navDepth > 0) history.back(); else location.hash = fallback; };
   function parseHash() {
     const [path, query] = location.hash.slice(1).split('?'), [name, arg] = path.split('/');
-    return { name: PAGES[name] ? name : 'home', arg, params: new URLSearchParams(query || '') };
+    return { name: PAGES[name] ? name : 'stock', arg, params: new URLSearchParams(query || '') };
   }
   function render() {
     if (!S || S.meta.signedOut) return;
@@ -747,13 +1034,14 @@
     if (PAGES[name][1]) PAGES[name][1](params, arg);
     const navName = name === 'quality' ? 'stock' : name;
     $$('[data-nav]').forEach(a => a.classList.toggle('active', a.dataset.nav === navName));
-    $('#menu').hidden = true;
+    $('#menu').hidden = true; $('#hint').hidden = true;
+    paintStatus();
     document.title = 'MT STOCK';
   }
 
   document.addEventListener('click', e => {
     const ed = e.target.closest('[data-edit]'), del = e.target.closest('[data-del]');
-    if (ed) location.hash = '#add?id=' + ed.dataset.edit;
+    if (ed) { const en = S.entries.find(x => x.id === ed.dataset.edit); if (en) goToCell(en.date + '|' + en.qualityId, en.inQty ? 'in' : 'out'); }
     else if (del) setTimeout(() => removeEntry(del.dataset.del), 0);
     if (!e.target.closest('#menu') && !e.target.closest('#avatar')) $('#menu').hidden = true;
     if (e.target.closest('#menu a')) $('#menu').hidden = true;
@@ -762,38 +1050,64 @@
 
   async function start() {
     $$('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)));
-    try { await DB.open(); await reload(); }
+    try { await DB.open(); await reload(); loadDraft(); }
     catch (e) {
       $('#view').innerHTML = `<div class="notice bad"><h2>Storage is not available</h2><p>${esc(e && e.message || e)}</p><p>MT STOCK cannot save data here. Do not use private/incognito mode, check that site storage is allowed and the device has free space, then reload. No data has been erased.</p></div>`;
       return;
     }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     $('#avatar').onclick = () => { $('#menu').hidden = !$('#menu').hidden; };
-    $('#logout').onclick = async () => { $('#menu').hidden = true; await flushNote(); try { await DB.setMeta('signedOut', true); await changed(); showLock(); } catch (e) { showError(e); } };
-    window.addEventListener('hashchange', async e => {
+    const menu = (id, fn) => { $(id).onclick = () => { $('#menu').hidden = true; fn(); }; };
+    menu('#mProfile', showProfile); menu('#mHelp', showHelp);
+    menu('#mSettings', () => { location.hash = '#settings'; });
+    menu('#mBackup', () => openSettingsAt('#doBackup', true));
+    menu('#mRestore', () => openSettingsAt('#doRestore', true));
+    $('#pendingChip').onclick = () => { location.hash = '#stock'; };
+    $('#logout').onclick = async () => {
+      $('#menu').hidden = true;
+      if (pendingCount() && !await dialog({ title: 'Logout with unsaved changes?', ok: 'Logout, keep draft', body: `<p>${pendingCount()} change(s) are not saved to your records yet. They stay on this device as a draft.</p>` })) return;
+      await flushNote(); if (pendingCount()) await writeDraft(true); try { await DB.setMeta('signedOut', true); await changed(); showLock(); } catch (e) { showError(e); } };
+    let route = parseHash().name, currentHash = location.hash, undoing = false, asking = false;
+    window.addEventListener('hashchange', async () => {
+      const next = parseHash().name;
+      if (undoing) { undoing = false; return; }
+      /* warn before leaving the table with unsaved typing (the draft is kept either way) */
+      if (route === 'stock' && next !== 'stock' && pendingCount() && !S.meta.signedOut) {
+        if (asking) return;
+        asking = true;
+        const target = location.hash;
+        const leave = await dialog({ title: 'You have unsaved changes', ok: 'Leave, keep draft', cancel: 'Stay on table', body: `<p>${pendingCount()} change(s) are <b>not saved</b> to your records. Reports will not include them. The draft stays on this device until you save or discard it.</p>` });
+        asking = false;
+        if (!leave) { pendingFocus = null; undoing = true; location.replace(currentHash || '#stock'); return; }
+        if (location.hash !== target) location.hash = target;
+      }
       navDepth++;
+      route = parseHash().name; currentHash = location.hash;
       await flushNote(); $$('dialog').forEach(d => d.remove());
-      render(); window.scrollTo(0, 0);
+      if (pendingFocus) { const run = pendingFocus; pendingFocus = null; run(); }
+      else { render(); window.scrollTo(0, 0); }
     });
     mq.addEventListener('change', () => { if (['stock', 'quality'].includes(parseHash().name)) render(); });
+    window.addEventListener('scroll', () => { $('#hint').hidden = true; }, true);
     if (channel) channel.onmessage = async () => {
       try {
         const wasOut = S.meta.signedOut; await reload();
+        if (S.meta.draft && S.meta.draft.at > draftS.at) { draftS = JSON.parse(JSON.stringify(S.meta.draft)); }
         if (S.meta.signedOut) return showLock();
         if (wasOut) { $('#lock').hidden = true; $('#app').hidden = false; return render(); }
         const n = parseHash().name;
-        if (n === 'add') { updatePreview(); if ($('#entryList')) $('#entryList').innerHTML = entryListHtml(); }
+        if (n === 'stock' && document.activeElement && document.activeElement.dataset.cell) paintFigures();
         else if (n === 'notes') { if (!noteDirty) render(); }
         else render();
       } catch (e) { showError(e); }
     };
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNote(); else if (parseHash().name === 'home') render(); });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { flushNote(); if (pendingCount()) writeDraft(true); } else if (parseHash().name === 'home') render(); });
     window.addEventListener('pagehide', flushNote);
-    window.addEventListener('beforeunload', e => { if (noteDirty) { flushNote(); e.preventDefault(); e.returnValue = ''; } });
+    window.addEventListener('beforeunload', e => { if (noteDirty || pendingCount()) { flushNote(); if (pendingCount()) writeDraft(true); e.preventDefault(); e.returnValue = ''; } });
     if (S.meta.signedOut) showLock(); else render();
     if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && !window.MT_STANDALONE) {
       navigator.serviceWorker.register('sw.js').then(reg => {
-        const offer = w => toast('An app update is ready. Your data is kept.', 'Update now', async () => { await flushNote(); navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true }); w.postMessage('activate'); }, 60000);
+        const offer = w => toast('An app update is ready. Your data is kept.', 'Update now', async () => { await flushNote(); if (pendingCount()) await writeDraft(true); navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true }); w.postMessage('activate'); }, 60000);
         if (reg.waiting && navigator.serviceWorker.controller) offer(reg.waiting);
         reg.addEventListener('updatefound', () => { const w = reg.installing; w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) offer(w); }); });
       }).catch(() => toast('Offline caching could not be set up. The app still saves data locally.', null, null, 8000));

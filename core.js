@@ -126,6 +126,15 @@
     }
     return { opening, in: i, out: o, closing: opening + i - o, days: count };
   }
+  /* One table cell pair = every saved entry of a quality on a date. */
+  function cellState(list) {
+    const s = { in: 0, out: 0, remarks: '' };
+    const notes = [];
+    for (const e of list.slice().sort((a, b) => a.createdAt - b.createdAt)) { s.in += e.inQty; s.out += e.outQty; if (e.remarks) notes.push(e.remarks); }
+    s.remarks = notes.join('\n');
+    s.sig = JSON.stringify([s.in, s.out, s.remarks]);
+    return s;
+  }
   const totals = list => list.reduce((t, r) => ({ opening: t.opening + r.opening, in: t.in + r.in, out: t.out + r.out, closing: t.closing + r.closing }), { opening: 0, in: 0, out: 0, closing: 0 });
 
   /* First date where a change would push a balance below zero (or further below).
@@ -146,5 +155,5 @@
     return null;
   }
 
-  g.Core = { calc, SCALE, MAX_QTY, NAMES, defaultQualities, parseQty, fmt, plain, localISO, showDate, validDate, lastDay, ledger, balanceAt, period, totals, findNegative };
+  g.Core = { cellState, calc, SCALE, MAX_QTY, NAMES, defaultQualities, parseQty, fmt, plain, localISO, showDate, validDate, lastDay, ledger, balanceAt, period, totals, findNegative };
 })(typeof window !== 'undefined' ? window : globalThis);

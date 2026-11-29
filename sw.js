@@ -1,6 +1,6 @@
 /* MT STOCK service worker: stores the app files for offline use.
    Change VERSION when app files change. It never touches your data (IndexedDB). */
-const VERSION = 'v4';
+const VERSION = 'v5';
 const PREFIX = 'mtstock:' + self.registration.scope + ':';
 const CACHE = PREFIX + VERSION;
 const FILES = ['./', './index.html', './styles.css', './core.js', './db.js', './export.js', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];

@@ -121,6 +121,63 @@
     return { ops: [['put', 'entries', r.entry], ['del', 'trash', id]], result: r.entry };
   });
 
+  /* Delete / restore several entries as one step (all or nothing). */
+  const deleteEntries = ids => mutate(s => {
+    const list = s.entries.filter(e => ids.includes(e.id));
+    if (!list.length || list.length !== ids.length) fail('These entries have already changed. Check the table and try again.');
+    guard(s, s.qualities, s.entries.filter(e => !ids.includes(e.id)), 'delete');
+    const now = Date.now(), ops = [];
+    for (const e of list) {
+      const q = s.qualities.find(x => x.id === e.qualityId);
+      ops.push(['put', 'trash', { id: e.id, entry: e, qualityName: q.name, deletedAt: now }], ['del', 'entries', e.id]);
+    }
+    /* keep the date row in the table after its entries are deleted */
+    const dates = [...new Set((s.meta.dates || []).concat(list.map(e => e.date)))].sort();
+    ops.push(['put', 'meta', { key: 'dates', value: dates }]);
+    return { ops, result: ids };
+  });
+  const restoreEntries = ids => mutate(s => {
+    const list = s.trash.filter(r => ids.includes(r.id));
+    if (list.length !== ids.length || s.entries.some(e => ids.includes(e.id))) fail('These records have already changed.');
+    guard(s, s.qualities, s.entries.concat(list.map(r => r.entry)), 'restore');
+    return { ops: list.flatMap(r => [['put', 'entries', r.entry], ['del', 'trash', r.id]]) };
+  });
+  const removeDate = date => mutate(s => {
+    if (s.entries.some(e => e.date === date)) fail('This date still has stock entries.');
+    return { ops: [['put', 'meta', { key: 'dates', value: (s.meta.dates || []).filter(d => d !== date) }]] };
+  });
+
+  /* SAVE CHANGES: every pending cell and new date in ONE transaction.
+     changes: [{date, qualityId, inQty, outQty, remarks, was}] where `was` is the saved state the user started from. */
+  const saveBatch = (changes, newDates, force) => mutate(s => {
+    const now = Date.now(), ops = [], conflicts = [], gone = new Set(), added = [];
+    for (const c of changes) {
+      const old = s.entries.filter(e => e.date === c.date && e.qualityId === c.qualityId).sort((a, b) => a.createdAt - b.createdAt);
+      const state = C.cellState(old);
+      if (!force && c.was !== state.sig) conflicts.push(c);
+      if (state.in === c.inQty && state.out === c.outQty && state.remarks === String(c.remarks || '').trim()) continue;
+      const q = s.qualities.find(x => x.id === c.qualityId);
+      old.forEach(e => gone.add(e.id));
+      if (c.inQty === 0 && c.outQty === 0) {
+        if (!old.length) fail(`${q ? q.name : 'A quality'} on ${C.showDate(c.date)} has remarks but no quantity. Enter IN or OUT, or clear the remarks.`);
+        /* emptied cells are never erased: the originals go to Deleted Records */
+        for (const e of old) ops.push(['put', 'trash', { id: e.id, entry: e, qualityName: q.name, deletedAt: now }], ['del', 'entries', e.id]);
+        continue;
+      }
+      const first = old[0];
+      const entry = Object.assign({ id: first ? first.id : uid(), createdAt: first ? first.createdAt : now }, cleanEntry(s, c), { updatedAt: now });
+      added.push(entry);
+      ops.push(['put', 'entries', entry]);
+      for (const e of old.slice(1)) ops.push(['del', 'entries', e.id]);
+    }
+    if (conflicts.length) { const e = new Error('Saved data changed'); e.conflicts = conflicts; throw e; }
+    for (const d of newDates) if (!C.validDate(d) || d > C.localISO()) fail('A new date row is invalid or in the future.');
+    guard(s, s.qualities, s.entries.filter(e => !gone.has(e.id)).concat(added), 'save');
+    const dates = [...new Set((s.meta.dates || []).concat(newDates, changes.map(c => c.date)))].sort();
+    ops.push(['put', 'meta', { key: 'dates', value: dates }], ['put', 'meta', { key: 'draft', value: { at: now, cells: {}, dates: [] } }]);
+    return { ops, result: now };
+  });
+
   const purge = id => mutate(() => ({ ops: [['del', 'trash', id]] }));
 
   const saveQuality = (id, name, startQty) => mutate(s => {
@@ -148,7 +205,7 @@
 
   /* ---------- Backup and restore ---------- */
   function snapshot(s) {
-    return { qualities: s.qualities, entries: s.entries, trash: s.trash, notes: s.notes, settings: s.settings };
+    return { qualities: s.qualities, entries: s.entries, trash: s.trash, notes: s.notes, settings: s.settings, dates: s.meta.dates || [] };
   }
   function checksum(text) { let h = 2166136261; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16); }
   async function makeBackup() {
@@ -187,12 +244,16 @@
       nids.add(n.id);
       return { id: n.id, title: n.title, body: n.body, createdAt: +n.createdAt || 0, updatedAt: +n.updatedAt || 0 };
     });
-    return { exportedAt: String(f.exportedAt || ''), data: { qualities, entries, trash, notes, settings: { allowNegative: !!(d.settings && d.settings.allowNegative) } } };
+    const dates = d.dates === undefined ? [] : d.dates;
+    if (!Array.isArray(dates) || !dates.every(C.validDate)) bad('date rows');
+    return { exportedAt: String(f.exportedAt || ''), data: { dates, qualities, entries, trash, notes, settings: { allowNegative: !!(d.settings && d.settings.allowNegative) } } };
   }
   const replaceOps = d => [
     ['clear', 'entries'], ['clear', 'trash'], ['clear', 'notes'],
     ...d.entries.map(v => ['put', 'entries', v]), ...d.trash.map(v => ['put', 'trash', v]), ...d.notes.map(v => ['put', 'notes', v]),
-    ['put', 'meta', { key: 'qualities', value: d.qualities }]
+    ['put', 'meta', { key: 'qualities', value: d.qualities }],
+    ['put', 'meta', { key: 'dates', value: d.dates || [] }],
+    ['put', 'meta', { key: 'draft', value: { at: Date.now(), cells: {}, dates: [] } }]
   ];
   /* Replaces data in one transaction and keeps a safety copy of what was there. */
   const restoreBackup = data => mutate(s => ({
@@ -210,5 +271,5 @@
     ]) };
   });
 
-  g.DB = { open, readAll, commit, uid, saveEntry, deleteEntry, restoreEntry, purge, saveQuality, setMeta, saveNote, deleteNote, makeBackup, parseBackup, restoreBackup, undoRestore };
+  g.DB = { deleteEntries, restoreEntries, removeDate, saveBatch, open, readAll, commit, uid, saveEntry, deleteEntry, restoreEntry, purge, saveQuality, setMeta, saveNote, deleteNote, makeBackup, parseBackup, restoreBackup, undoRestore };
 })(window);
