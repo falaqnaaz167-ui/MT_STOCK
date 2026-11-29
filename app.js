@@ -237,21 +237,75 @@
   }
 
   /* ---------- Delete from the table ---------- */
-  async function deleteCells(keys, heading) {
-    const saved = S.entries.filter(e => keys.includes(e.date + '|' + e.qualityId));
-    const typed = keys.filter(k => draftS.cells[k]);
-    if (!saved.length && !typed.length) return alertBox('Nothing to delete', 'This cell has no stock entry.');
-    const facts = saved.map(e => entryFacts(e, qLabel(qById(e.qualityId)))).join('<hr>');
-    if (!await dialog({ title: heading, ok: 'Delete', danger: true, body: saved.length ? `${facts}<p>${saved.length > 1 ? 'These entries' : 'This entry'} (IN and OUT) will move to Deleted Records.${typed.length ? ' Unsaved typing here is also removed.' : ''}</p>` : '<p>This is unsaved typing only. It will be removed.</p>' })) return;
+  /* One window for a date row: tick exactly the values to delete. Nothing is ticked unless asked for. */
+  async function deleteRow(date, presetQid) {
+    const keys = [...new Set(S.entries.filter(e => e.date === date).map(e => e.date + '|' + e.qualityId).concat(Object.keys(draftS.cells).filter(k => k.startsWith(date + '|'))))];
+    const items = S.qualities.map(q => {
+      const key = date + '|' + q.id;
+      if (!keys.includes(key)) return null;
+      const base = savedState(key), now = cellValue(key, base), d = draftS.cells[key] || {};
+      const values = ['in', 'out'].filter(f => base[f] || d[f] !== undefined).map(f => ({ f, text: d[f] !== undefined && C.calc(d[f]).error ? d[f] : F(d[f] !== undefined ? now[f] : base[f]), unsaved: d[f] !== undefined }));
+      return values.length ? { q, key, values } : null;
+    }).filter(Boolean);
+
+    if (!items.length) {
+      if (!await dialog({ title: 'Delete row ' + C.showDate(date) + '?', ok: 'Delete row', danger: true, body: '<p>This row has no values.</p>' })) return;
+      try {
+        for (const k of keys) delete draftS.cells[k];
+        draftS.dates = draftS.dates.filter(d => d !== date);
+        await writeDraft(true); await DB.removeDate(date); await changed(); selected = null; render(); toast('Row deleted.');
+      } catch (e) { showError(e); }
+      return;
+    }
+    const preset = presetQid && items.some(i => i.q.id === presetQid);
+    const rows = items.map(i => `<div class="pick"><b>${qHtml(i.q)}</b>${i.values.map(v => `<label><input type="checkbox" data-pick="${i.key}|${v.f}"${preset && i.q.id === presetQid ? ' checked' : ''}><span>${v.f.toUpperCase()} <b>${esc(v.text)}</b>${v.unsaved ? '<small>unsaved</small>' : ''}</span></label>`).join('')}</div>`).join('');
+    const chosen = await new Promise(resolve => {
+      const done = dialog({
+        title: 'Delete – ' + C.showDate(date), ok: 'Delete selected', danger: true,
+        body: `<label class="pickall"><input type="checkbox" id="pickAll"><span>Whole row</span></label><div class="picks">${rows}</div>`,
+        validate: d => {
+          const list = $$('[data-pick]:checked', d).map(x => x.dataset.pick);
+          if (!list.length) throw new Error('Select a value to delete.');
+          resolve({ list, whole: list.length === $$('[data-pick]', d).length });
+        }
+      });
+      const dlg = $$('dialog').pop(), all = $('#pickAll', dlg), boxes = $$('[data-pick]', dlg), btn = $('button[type=submit]', dlg);
+      const sync = () => { const n = boxes.filter(b => b.checked).length; all.checked = n === boxes.length; all.indeterminate = n > 0 && n < boxes.length; btn.disabled = !n; btn.innerHTML = icon('trash') + (n === boxes.length ? ' Delete whole row' : n ? ` Delete selected (${n})` : ' Delete selected'); };
+      all.onchange = () => { boxes.forEach(b => { b.checked = all.checked; }); sync(); };
+      boxes.forEach(b => { b.onchange = sync; });
+      sync();
+      done.then(ok => { if (!ok) resolve(null); });
+    });
+    if (!chosen) return;
+
+    const picks = new Map();
+    for (const p of chosen.list) {
+      const [d, qid, f] = p.split('|'), key = d + '|' + qid;
+      if (!picks.has(key)) picks.set(key, { date: d, qualityId: qid, fields: [] });
+      picks.get(key).fields.push(f);
+    }
+    const hadSaved = [...picks].some(([k, p]) => { const b = savedState(k); return p.fields.some(f => b[f]); });
+    const typedBefore = JSON.parse(JSON.stringify(draftS));
     try {
-      const ids = saved.map(e => e.id);
-      if (ids.length) await DB.deleteEntries(ids);
-      for (const k of typed) delete draftS.cells[k];
-      await writeDraft(true); await changed(); render();
-      if (ids.length) toast('Entry deleted.', 'Undo Delete', async () => {
-        try { await DB.restoreEntries(ids); await changed(); render(); toast('Deletion undone. Original entry restored.'); } catch (e) { showError(e); }
-      }); else toast('Unsaved entry removed.');
-    } catch (e) { showError(e); }
+      const token = hadSaved || chosen.whole ? await DB.deleteValues([...picks.values()], chosen.whole ? date : null) : null;
+      await reload();
+      for (const [k, p] of picks) {
+        const d = draftS.cells[k]; if (!d) continue;
+        for (const f of p.fields) delete d[f];
+        if (chosen.whole || (d.in === undefined && d.out === undefined && d.remarks === undefined)) delete draftS.cells[k]; else d.was = savedState(k).sig;
+      }
+      if (chosen.whole) draftS.dates = draftS.dates.filter(d => d !== date);
+      await writeDraft(true); await changed(); selected = null; render();
+      const message = chosen.whole ? 'Row deleted.' : 'Deleted.';
+      if (token && token.originals.length) toast(message, 'Undo', async () => {
+        try {
+          await DB.undoDelete(token); await reload();
+          for (const k of picks.keys()) if (typedBefore.cells[k] && !draftS.cells[k]) draftS.cells[k] = Object.assign(typedBefore.cells[k], { was: savedState(k).sig });
+          await writeDraft(true); await changed(); render(); toast('Restored.');
+        } catch (e) { showError(e); }
+      });
+      else toast(message);
+    } catch (e) { if (e.userError) alertBox('Not deleted', e.message); else showError(e); }
   }
 
   /* ---------- Master Stock Table ---------- */
@@ -306,11 +360,11 @@
       const t = m.dayTotals.get(date);
       const totals = !tot ? '' : (full ? `<td class="qs totcol" data-day-in="${date}">${num(t.in)}</td><td class="totcol" data-day-out="${date}">${num(t.out)}</td>` : '') + `<td class="balcell totcol" data-day-bal="${date}">${bal(t.bal)}</td>`;
       const isNew = !savedDates().has(date);
-      return `<tr data-row="${date}"><th class="datecol" scope="row"><button type="button" class="datebtn" data-datemenu="${date}" title="Date options">${C.showDate(date)}</button>${isNew ? '<span class="newtag">new</span>' : ''}</th>${cells}${totals}</tr>`;
+      return `<tr data-row="${date}"><th class="datecol${isNew ? ' isnew' : ''}" scope="row"><div class="datewrap"><button type="button" class="bin" data-delrow="${date}" title="Delete" aria-label="Delete values on ${C.showDate(date)}">${icon('trash')}</button><button type="button" class="datebtn" data-movedate="${date}" title="Change date" aria-label="Change date ${C.showDate(date)}"><span>${C.showDate(date)}</span>${icon('edit')}</button></div></th>${cells}${totals}</tr>`;
     }).join('');
     const sumCells = x => (full ? `<td class="qs" data-sum="in|${x}"></td><td data-sum="out|${x}"></td>` : '') + `<td class="balcell" data-sum="bal|${x}"></td>`;
     const span = (S.qualities.length + (tot ? 1 : 0)) * (full ? 3 : 1);
-    const foot = `<tr class="addrow"><th class="datecol">${addBtn}</th><td colspan="${span}"><span>${m.dates.length ? '' : 'No date rows for this period. Press + ADD DATE, then type straight into the table.'}</span></td></tr>
+    const foot = `<tr class="addrow"><th class="datecol">${addBtn}</th><td colspan="${span}"><span>${m.dates.length ? '' : 'No dates yet'}</span></td></tr>
       ${tot ? `<tr class="totrow"><th class="datecol">TOTAL</th>${S.qualities.map(q => sumCells(q.id)).join('')}${sumCells(TOTAL)}</tr>` : ''}`;
     return `<table><thead>${head}</thead><tbody>${body}</tbody><tfoot>${foot}</tfoot></table>`;
   }
@@ -318,10 +372,10 @@
   function cardEntryHtml(m) {
     const dates = m.dates;
     if (!dates.includes(ui.cardDate)) ui.cardDate = dates[dates.length - 1] || '';
-    const bar = `<div class="datebar"><label>Date<select id="cardDate"${dates.length ? '' : ' disabled'}>${dates.length ? dates.slice().reverse().map(d => `<option value="${d}"${d === ui.cardDate ? ' selected' : ''}>${C.showDate(d)}</option>`).join('') : '<option>No dates yet</option>'}</select></label><button type="button" class="btn adddate-big" data-adddate>+ ADD DATE</button></div>`;
-    if (!ui.cardDate) return bar + '<div class="empty">Press + ADD DATE, then type IN and OUT on the quality cards.</div>';
+    const bar = `<div class="datebar"><label>Date<select id="cardDate"${dates.length ? '' : ' disabled'}>${dates.length ? dates.slice().reverse().map(d => `<option value="${d}"${d === ui.cardDate ? ' selected' : ''}>${C.showDate(d)}</option>`).join('') : '<option>No dates yet</option>'}</select></label>${ui.cardDate ? `<button type="button" class="bin big" data-delrow="${ui.cardDate}" title="Delete" aria-label="Delete values on this date">${icon('trash')}</button>` : '<span></span>'}${ui.cardDate ? `<button type="button" class="btn light changedate" data-movedate="${ui.cardDate}">${icon('edit')} Change date</button>` : ''}<button type="button" class="btn adddate-big" data-adddate>+ ADD DATE</button></div>`;
+    if (!ui.cardDate) return bar + '<div class="empty">No dates yet</div>';
     return `${bar}<div class="two"><label>Quality<select id="cardQ">${qOptions(ui.cardQ, 'All qualities')}</select></label><label>Search<input type="search" id="cardSearch" placeholder="Quality name" value="${esc(ui.stockSearch)}"></label></div>
-      <div class="rowbtns"><button type="button" class="btn light small" data-datemenu="${ui.cardDate}">Date options</button></div><div class="grid cards" id="cards">${cardsHtml(m)}</div>`;
+      <div class="grid cards" id="cards">${cardsHtml(m)}</div>`;
   }
   function cardsHtml(m) {
     const date = ui.cardDate, term = ui.stockSearch.trim().toLowerCase();
@@ -343,19 +397,19 @@
     const years = []; for (let y = Math.max(...ys); y >= Math.min(...ys, thisYear - 5); y--) years.push(y);
     const months = `<option value="00"${ui.mm === '00' ? ' selected' : ''}>Whole year</option>` + Array.from({ length: 12 }, (_, i) => { const v = String(i + 1).padStart(2, '0'); return `<option value="${v}"${v === ui.mm ? ' selected' : ''}>${new Date(2000, i, 1).toLocaleDateString('en-GB', { month: 'long' })}</option>`; }).join('');
     const tool = (attrs, ic, label, tag = 'button') => `<${tag} class="tool" ${attrs}>${icon(ic)}<span>${label}</span></${tag}>`;
-    const card = (id, ic, title, note) => `<div class="card sumcard"><span class="qicon">${icon(ic)}</span><div><div class="label">${title}</div><div class="value" id="${id}"></div><small>${note}</small></div></div>`;
-    return `<div class="titlebar"><h1>MT STOCK – Stock Management System</h1><div class="monthsel"><select id="selMonth" aria-label="Month">${months}</select><select id="selYear" aria-label="Year">${years.map(y => `<option${y === +ui.yy ? ' selected' : ''}>${y}</option>`).join('')}</select></div></div>
-    <div class="toolbar tools" role="toolbar">
+    const card = (id, ic, title, note) => `<div class="card sumcard"><span class="qicon">${icon(ic)}</span><div><div class="label">${title}</div><div class="value" id="${id}"></div></div></div>`;
+    return `<div class="controls"><div class="monthsel"><select id="selMonth" aria-label="Month">${months}</select><select id="selYear" aria-label="Year">${years.map(y => `<option${y === +ui.yy ? ' selected' : ''}>${y}</option>`).join('')}</select></div>
+    <div class="savebar" id="savebar"><span id="saveStatus" role="status"></span><button type="button" class="btn light" id="discardBtn">Discard Changes</button><button type="button" class="btn savebtn" id="saveBtn">SAVE CHANGES</button></div></div>
+    <div class="tools" role="toolbar">
       ${tool('type="button" id="toolCalc"', 'calc', 'Calculator')}
       ${tool(`type="button" id="detailsBtn" aria-pressed="${ui.details}"`, 'stock', (ui.details ? 'HIDE' : 'SHOW') + ' IN / OUT DETAILS')}
       ${tool('href="#reports"', 'reports', 'Reports', 'a')}${tool('href="#home"', 'home', 'Summary', 'a')}
       ${tool('href="#trash"', 'trash', `Deleted Records (${S.trash.length})`, 'a')}${tool('href="#notes"', 'notes', 'My Notes', 'a')}
     </div>
-    <div class="savebar" id="savebar"><span id="saveStatus" role="status"></span><span class="spacer"></span><button type="button" class="btn light" id="discardBtn">Discard Changes</button><button type="button" class="btn savebtn" id="saveBtn">SAVE CHANGES</button></div>
     <div id="negWarn" class="notice bad" hidden></div>
     ${mq.matches ? viewSwitch() : ''}
     ${phoneCards() ? cardEntryHtml(m) : `<div class="register ${ui.details ? 'full' : 'compact'}" id="register">${tableHtml(m)}</div>`}
-    <div class="cellbar" id="cellbar"><span id="cellName">Tap a cell to select it.</span><button type="button" class="btn small light" id="remarkBtn" disabled>Remarks</button><button type="button" class="btn small danger-light" id="delBtn" disabled>${icon('trash')} Delete Entry</button></div>
+    <div class="cellbar" id="cellbar" hidden><span id="cellName"></span><button type="button" class="btn small light" id="remarkBtn">Remarks</button><button type="button" class="btn small danger-light" id="delBtn">${icon('trash')} Delete</button></div>
     <h2 class="cardtitle">${periodName()}</h2>
     <div class="grid sumcards">${card('cTotal', 'stock', 'Total Stock', 'Opening stock + Total IN')}${card('cIn', 'add', 'Total IN', 'Received in this period')}${card('cOut', 'reports', 'Total OUT', 'Issued in this period')}${card('cBal', 'home', 'Available Balance', 'Total Stock − Total OUT')}</div>
     <div class="rowbtns"><button type="button" class="btn light" id="totalsBtn" aria-pressed="${ui.totals}">${ui.totals ? 'Hide' : 'Show'} totals in table</button><span class="spacer"></span><button type="button" class="btn light" data-regx="xlsx">Export Excel</button><button type="button" class="btn light" data-regx="pdf">Export PDF</button></div>`;
@@ -370,7 +424,7 @@
     if (!bar) return;
     bar.classList.toggle('pending', n > 0);
     const bad = invalidKeys().length;
-    $('#saveStatus').textContent = saveBusy ? 'Saving…' : n ? `● Unsaved changes: ${n}${bad ? ` (${bad} need correction)` : ''}` : 'All changes saved';
+    $('#saveStatus').textContent = saveBusy ? 'Saving…' : n ? `${n} unsaved${bad ? ` · ${bad} to correct` : ''}` : 'Saved';
     $('#saveBtn').disabled = !n || saveBusy; $('#discardBtn').disabled = !n || saveBusy;
   }
   /* update every calculated figure without redrawing the table, so the cursor never moves */
@@ -402,10 +456,10 @@
     if (!$('#cellbar')) return;
     $$('.sel').forEach(el => el.classList.remove('sel'));
     const ok = !!selected;
-    $('#remarkBtn').disabled = !ok; $('#delBtn').disabled = !ok;
-    if (!ok) { $('#cellName').textContent = 'Tap a cell to select it.'; return; }
+    $('#cellbar').hidden = !ok;
+    if (!ok) return;
     const key = selected.date + '|' + selected.qid, v = cellValue(key, savedState(key));
-    $('#cellName').innerHTML = `Selected: <b>${esc(qLabel(qById(selected.qid)))}</b> · ${C.showDate(selected.date)}${v.remarks ? ` · <i>${esc(v.remarks.slice(0, 60))}</i>` : ''}`;
+    $('#cellName').innerHTML = `<b>${esc(qLabel(qById(selected.qid)))}</b> · ${C.showDate(selected.date)}${v.remarks ? ` · <i>${esc(v.remarks.slice(0, 60))}</i>` : ''}`;
     const el = $(`[data-cell="${key}|${selected.field}"]`);
     if (el) el.closest('td,label').classList.add('sel');
   }
@@ -448,23 +502,79 @@
       if (row) row.scrollIntoView({ block: 'nearest' });
       const first = $(`[data-cell^="${date}|"]`);
       if (first && !mq.matches) first.focus({ preventScroll: true });
-      toast(existed ? `${C.showDate(date)} is already in the table.` : `Row ${C.showDate(date)} added. Type in the cells, then SAVE CHANGES.`);
+      if (existed) toast(`${C.showDate(date)} is already in the table.`);
     });
   }
-  async function dateMenu(date) {
-    const keys = [...new Set(S.entries.filter(e => e.date === date).map(e => e.date + '|' + e.qualityId).concat(Object.keys(draftS.cells).filter(k => k.startsWith(date))))];
-    const body = keys.length
-      ? `<p>${keys.length} quality entr${keys.length > 1 ? 'ies' : 'y'} on this date. Deleting moves saved entries to Deleted Records.</p>`
-      : '<p>This date row is empty.</p>';
-    if (!await dialog({ title: 'Date ' + C.showDate(date), ok: keys.length ? 'Delete all entries on this date…' : 'Remove empty row', cancel: 'Close', danger: true, body })) return;
-    if (keys.length) return deleteCells(keys, `Delete all entries on ${C.showDate(date)}?`);
-    draftS.dates = draftS.dates.filter(d => d !== date);
-    try { await writeDraft(true); await DB.removeDate(date); await changed(); render(); toast('Empty row removed.'); } catch (e) { showError(e); }
+  /* ---------- Change the date of a row ---------- */
+  const draftKeysOn = date => Object.keys(draftS.cells).filter(k => k.startsWith(date + '|'));
+  const hasValues = date => S.entries.some(e => e.date === date) || draftKeysOn(date).length > 0;
+  /* move unsaved typing (and an unsaved new row) from one date to another */
+  function moveDraft(from, to, keys) {
+    for (const k of keys) {
+      if (!draftS.cells[k]) continue;
+      draftS.cells[to + '|' + k.split('|')[1]] = draftS.cells[k];
+      delete draftS.cells[k];
+    }
+    draftS.dates = draftS.dates.filter(d => d !== from);
+    if (!savedDates().has(to) && !draftS.dates.includes(to)) draftS.dates.push(to);
   }
+  function showDateRow(date) {
+    ui.yy = date.slice(0, 4); if (ui.mm !== '00') ui.mm = date.slice(5, 7);
+    ui.cardDate = date; selected = null; render();
+    const row = $(`[data-row="${date}"]`);
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  }
+  async function changeDate(from) {
+    const today = C.localISO();
+    const to = await dialog({
+      title: 'Change date', ok: 'Change date',
+      body: `<p>Current date: <b>${C.showDate(from)}</b></p><label>New date<input type="date" id="moveTo" min="2000-01-01" max="${today}" value="${from}"></label>`,
+      validate: d => {
+        const v = $('#moveTo', d).value;
+        if (!C.validDate(v)) throw new Error('Choose a valid date.');
+        if (v > today) throw new Error('The date cannot be in the future.');
+        if (v === from) throw new Error('Choose a different date.');
+        return v;
+      }
+    });
+    if (!to) return;
+    try {
+      await reload();
+      const merge = hasValues(from) && hasValues(to);
+      if (merge) {
+        /* combining is only done on saved figures, so nothing unsaved can be mixed up or lost */
+        if (draftKeysOn(from).length || draftKeysOn(to).length) return alertBox('Save first', `${C.showDate(to)} already has entries. Press SAVE CHANGES (or discard) first, then change the date.`);
+        const both = S.qualities.filter(q => savedList(from + '|' + q.id).length && savedList(to + '|' + q.id).length);
+        const lines = both.map(q => { const a = savedState(from + '|' + q.id), b = savedState(to + '|' + q.id); return `<li><b>${qHtml(q)}</b>: IN ${F(a.in)} + ${F(b.in)} = ${F(a.in + b.in)}, OUT ${F(a.out)} + ${F(b.out)} = ${F(a.out + b.out)}</li>`; }).join('');
+        if (!await dialog({ title: C.showDate(to) + ' already has entries', ok: both.length ? 'Add together' : 'Move into that row', danger: true, body: both.length ? `<p>Nothing will be overwritten. These qualities will be added together:</p><ul>${lines}</ul>` : '<p>The two dates use different qualities. Nothing will be overwritten.</p>' })) return;
+      }
+      const keys = draftKeysOn(from);
+      const stored = savedDates().has(from);
+      const token = stored ? await DB.moveDate(from, to, merge) : null;
+      await reload();
+      moveDraft(from, to, keys);
+      await writeDraft(true); await changed(); showDateRow(to);
+      toast(`Date changed to ${C.showDate(to)}.${pendingCount() ? ' Press SAVE CHANGES to save the unsaved part.' : ''}`, 'Undo', async () => {
+        try {
+          await reload();
+          const movedKeys = keys.map(k => to + '|' + k.split('|')[1]);
+          const stillTyped = movedKeys.filter(k => draftS.cells[k]);
+          if (!token && stillTyped.length !== movedKeys.length) return alertBox('Cannot undo', 'These values have been saved or changed. Use Change date again.');
+          if (!merge && (draftKeysOn(from).length || S.entries.some(e => e.date === from))) return alertBox('Cannot undo', `${C.showDate(from)} has new entries. Use Change date again.`);
+          if (token) await DB.undoMove(token);
+          await reload();
+          moveDraft(to, from, stillTyped);
+          if (token && !token.toHadRow) draftS.dates = draftS.dates.filter(d => d !== to);
+          await writeDraft(true); await changed(); showDateRow(from); toast('Date change undone.');
+        } catch (e) { showError(e); }
+      });
+    } catch (e) { if (e.userError) alertBox('Date not changed', e.message); else showError(e); }
+  }
+
   async function editRemarks() {
     if (!selected) return;
     const key = selected.date + '|' + selected.qid, v = cellValue(key, savedState(key));
-    const ok = await dialog({ title: 'Remarks', ok: 'Keep', body: `<p>${esc(qLabel(qById(selected.qid)))} · ${C.showDate(selected.date)}</p><label>Remarks (optional)<textarea id="rem" rows="4">${esc(v.remarks)}</textarea></label><p class="muted small-text">Stored when you press SAVE CHANGES. A remark needs an IN or OUT quantity.</p>`, validate: d => { setField(key, 'remarks', $('#rem', d).value); } });
+    const ok = await dialog({ title: 'Remarks', ok: 'Keep', body: `<p>${esc(qLabel(qById(selected.qid)))} · ${C.showDate(selected.date)}</p><label>Remarks (optional)<textarea id="rem" rows="4">${esc(v.remarks)}</textarea></label>`, validate: d => { setField(key, 'remarks', $('#rem', d).value); } });
     if (ok) { paintFigures(); paintSelection(); }
   }
 
@@ -499,13 +609,14 @@
     $('#saveBtn').onclick = saveChanges;
     $('#discardBtn').onclick = discardChanges;
     $('#remarkBtn').onclick = editRemarks;
-    $('#delBtn').onclick = () => selected && deleteCells([selected.date + '|' + selected.qid], 'Delete this entry?');
+    $('#delBtn').onclick = () => selected && deleteRow(selected.date, selected.qid);
     $$('[data-view]').forEach(b => b.onclick = () => { ui.phoneView = b.dataset.view; remember('mtstock-view', ui.phoneView); render(); });
     $$('[data-regx]').forEach(b => b.onclick = () => exportRegister(b.dataset.regx));
 
     view.addEventListener('click', e => {
       if (e.target.closest('[data-adddate]')) return addDate();
-      const dm = e.target.closest('[data-datemenu]'); if (dm) return dateMenu(dm.dataset.datemenu);
+      const dr = e.target.closest('[data-delrow]'); if (dr) return deleteRow(dr.dataset.delrow);
+      const mv = e.target.closest('[data-movedate]'); if (mv) return changeDate(mv.dataset.movedate);
       const cb = e.target.closest('td[data-bal]');
       if (cb) { if (!ui.details) goToCell(cb.dataset.bal, 'in'); else select(cb.dataset.bal, 'in'); }
     });
@@ -736,7 +847,7 @@
     <div class="grid stats">${tile(word + ' IN total', F(r.total.in))}${tile(word + ' OUT total', F(r.total.out))}${tile(cn, bal(r.total.closing), 'main')}${tile('Overall available stock (now)', bal(r.available))}</div>
     <div class="tablewrap"><table class="rtable"><thead><tr><th>Quality</th><th>Opening</th><th>IN</th><th>OUT</th><th>${cn}</th></tr></thead>
     <tbody>${r.rows.map(x => tr(`<a href="#quality/${x.q.id}">${qHtml(x.q)}</a>`, x, x.in || x.out || x.opening || x.closing ? '' : 'zero')).join('')}${ui.repQ ? '' : tr('Overall total', r.total, 'total')}</tbody></table></div>
-    <p class="muted small-text">Opening balance carries forward all earlier movements. Closing = Opening + IN − OUT.</p>`;
+    `;
   }
   function pageReports() {
     const thisYear = +C.localISO().slice(0, 4);
@@ -774,7 +885,7 @@
     return list.map(r => `<article class="card deleted">${entryFacts(r.entry, qLabel(qById(r.entry.qualityId)))}<p class="muted small-text">Deleted on ${stamp(r.deletedAt)}${r.qualityName && r.qualityName !== qById(r.entry.qualityId).name ? ` · quality was then named “${esc(r.qualityName)}”` : ''}</p><div class="rowbtns"><button class="btn" data-restore="${r.id}">Restore</button><button class="btn danger-light" data-purge="${r.id}">Delete permanently</button></div></article>`).join('');
   }
   function pageTrash() {
-    return `<div class="pagehead"><div><a href="#stock" class="backlink">${icon('back')} Stock</a><h1>Deleted Records</h1><p class="muted">These do not count in any balance or report unless restored.</p></div></div>
+    return `<div class="pagehead"><div><a href="#stock" class="backlink">${icon('back')} Stock</a><h1>Deleted Records</h1></div></div>
     <input type="search" id="trashSearch" placeholder="Search deleted records" aria-label="Search deleted records" value="${esc(ui.trashSearch)}"><div class="grid trashgrid" id="trashList">${trashList()}</div>`;
   }
   function bindTrash() {
@@ -913,11 +1024,11 @@
     <section class="card"><h2>Storage on this device</h2><p>Records: ${S.entries.length} active, ${S.trash.length} deleted, ${S.notes.length} notes.</p><p id="storageInfo" class="muted">Checking…</p><p id="offlineInfo" class="muted"></p></section>
     <section class="card"><h2>Administrator</h2>
       <label class="switch"><input type="checkbox" id="allowNeg"${S.settings.allowNegative ? ' checked' : ''}> <span>Allow negative stock</span></label>
-      <p class="muted small-text">Off by default. Balances are checked at the end of each day.</p>
+      
       <div class="rowbtns"><button class="btn light" id="setPin">${S.meta.lock ? 'Change PIN' : 'Set administrator PIN'}</button>${S.meta.lock ? '<button class="btn light" id="removePin">Remove PIN</button>' : ''}</div>
       <p class="muted small-text">The PIN protects sign-in after Logout and the negative-stock setting. It is a screen lock and does not encrypt data or backup files.</p></section>
     </div>
-    <section class="card"><h2>Qualities</h2><p class="muted">Rename a quality or set the stock held before your first entry. “Bc” appears twice in your list; both are kept separately, tagged #12 and #25 by list position, until you rename them.</p>
+    <section class="card"><h2>Qualities</h2>
       <ul class="qlist">${S.qualities.map(q => `<li><span><b>${qHtml(q)}</b><small>Starting stock ${F(q.startQty)}</small></span><button class="btn small light" data-q="${q.id}">Edit</button></li>`).join('')}</ul></section>`;
   }
   function bindSettings() {
@@ -991,7 +1102,7 @@
     dialog({ title: 'Profile', ok: 'Close', cancel: null, body: `<div class="who"><span class="avatar">MT</span><span><b>Mohammed Taqi</b><br><span class="muted">Administrator</span></span></div><dl class="facts"><dt>Qualities</dt><dd>${S.qualities.length}</dd><dt>Saved entries</dt><dd>${S.entries.length}</dd><dt>Notes</dt><dd>${S.notes.length}</dd><dt>Last backup</dt><dd>${S.meta.lastBackup ? stamp(S.meta.lastBackup) : 'never'}</dd></dl><p class="muted small-text">Data is kept on this device.</p>` });
   }
   function showHelp() {
-    dialog({ title: 'Help', ok: 'Close', cancel: null, body: `<ol><li>Press <b>+ ADD DATE</b> and choose the date.</li><li>Type in the IN and OUT cells. Sums such as <b>25*4</b> or <b>100+50</b> work.</li><li>Balances update as you type. Opening + IN − OUT.</li><li>Press <b>SAVE CHANGES</b> once to save everything.</li></ol><p><b>Keys:</b> Tab moves across, Enter moves down, arrows move around, Esc puts back the saved value.</p><p><b>Delete:</b> select a cell, then Delete Entry. To remove a date row, tap the date.</p><p><b>Starting stock:</b> Settings → Qualities → Edit.</p><p><b>Backup:</b> use Backup Data often and keep the file off this device.</p>` });
+    dialog({ title: 'Help', ok: 'Close', cancel: null, body: `<ol><li>Press <b>+ ADD DATE</b> and choose the date.</li><li>Type in the IN and OUT cells. Sums such as <b>25*4</b> or <b>100+50</b> work.</li><li>Balances update as you type. Opening + IN − OUT.</li><li>Press <b>SAVE CHANGES</b> once to save everything.</li></ol><p><b>Keys:</b> Tab moves across, Enter moves down, arrows move around, Esc puts back the saved value.</p><p><b>Delete:</b> tap the dustbin beside a date, tick the values (or Whole row), then delete.</p><p><b>Change date:</b> tap the date in the row.</p><p><b>Starting stock:</b> Settings → Qualities → Edit.</p><p><b>Backup:</b> use Backup Data often and keep the file off this device.</p>` });
   }
   const openSettingsAt = (selector, act) => {
     const run = () => { const el = $(selector); if (el) { el.scrollIntoView({ block: 'center' }); if (act) el.click(); } };

@@ -355,4 +355,90 @@ td.balcell.changed,b.changed{background:#fdf0cc!important}
   #pendingChip{font-size:.75rem;padding:6px 8px}
 }
 
+/* ---------- clean layout (v6) ---------- */
+body{font-size:14px;line-height:1.45}
+h1,h2,h3,.brand,.stat .value,.sumcard .value,.hero .value,.pair .value,.avatar,.ntitle,.bignum{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+h1{font-size:1.25rem;font-weight:650}h2{font-size:1.05rem;font-weight:650}h3{font-size:1rem;font-weight:650}
+header{padding:6px 16px;padding-top:max(6px,env(safe-area-inset-top));background:var(--head);box-shadow:none}
+.brand{font-size:1.05rem;font-weight:700;letter-spacing:.02em}.brand span{font-weight:400;color:#d9c4a1;letter-spacing:0}
+.avatar{width:34px;height:34px;font-size:12px}
+.card{border-radius:10px;box-shadow:none}
+.btn{font-size:.85rem;font-weight:600;padding:6px 14px;min-height:34px;border-radius:7px}
+main{padding-top:12px}
+.controls{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:8px}
+.monthsel select{min-height:34px;padding:4px 8px;font-size:14px;border-radius:7px}
+.savebar,.savebar.pending{position:static;background:none;border:0;padding:0;margin:0;display:flex;flex-wrap:nowrap;gap:8px;align-items:center}
+#saveStatus{font-size:.82rem;font-weight:500;color:var(--muted)}
+.savebar.pending #saveStatus{color:#8a4f12;font-weight:700}
+.savebtn{min-width:132px;font-size:.85rem;letter-spacing:.02em}
+.tools{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.tool,#detailsBtn,#detailsBtn[aria-pressed=false]{flex-direction:row;background:var(--card);color:var(--head);border:1px solid var(--line);border-radius:7px;padding:5px 11px;min-height:34px;font-size:.8rem;font-weight:600;gap:6px}
+.tool:hover{background:var(--cream)}
+.register,.register.empty-reg{max-height:calc(100vh - 245px);border-radius:8px}
+.register thead th{font-size:.85rem;font-weight:650}
+.register thead tr:nth-child(2) th{font-size:.68rem;font-weight:600}
+.register input.cell{font-size:14px}
+.register tbody .datecol{font-weight:600}
+.register .datecol{min-width:132px;padding-left:4px!important;padding-right:8px!important}
+.datewrap{display:flex;align-items:center;gap:4px;white-space:nowrap}
+.datecol.isnew .datewrap span{color:#9a5b17}
+.bin{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:none;border:0;border-radius:6px;background:none;color:#9b5a48;cursor:pointer;padding:0}
+.bin:hover{background:#f3dcd3;color:var(--bad)}.bin svg{width:16px;height:16px}
+.bin.big{width:44px;height:44px;border:1px solid var(--line2);background:var(--card)}.bin.big svg{width:20px;height:20px}
+.datebar{grid-template-columns:1fr auto auto}
+.viewswitch{max-width:240px;border-radius:7px;margin-bottom:8px}.viewswitch button{min-height:34px;font-size:.8rem}
+.cellbar{margin:8px 0;gap:6px}
+.cardtitle{font-size:.85rem;color:var(--muted);margin:12px 0 6px}
+.sumcards{gap:8px}.sumcard{padding:10px 12px;gap:10px}.sumcard .qicon{width:34px;height:34px;border-radius:8px}.sumcard .qicon svg{width:17px;height:17px}
+.sumcard .label{font-size:.78rem;font-weight:500}.sumcard .value{font-size:1.25rem;font-weight:700}
+.stat .value{font-size:1.4rem}.hero .value{font-size:2rem}.hero .stat{padding:16px 20px}.pair .value{font-size:1.15rem}
+.pickall,.pick label{display:flex;align-items:center;gap:8px;margin:0;font-weight:500;color:var(--text);cursor:pointer;min-height:40px}
+.pickall{border-bottom:1px solid var(--line);font-weight:700;margin-bottom:4px}
+.pick{display:grid;grid-template-columns:70px 1fr 1fr;gap:8px;align-items:center;border-bottom:1px solid var(--line)}
+.pick label:nth-child(2):last-child{grid-column:2/-1}
+.pick small{display:block;font-size:.68rem;color:#9a5b17}
+.pickall input,.pick input{width:19px;height:19px;flex:none}
+.picks{max-height:46vh;overflow:auto;margin-bottom:12px}
+dialog{padding:16px;width:min(420px,calc(100vw - 20px))}
+dialog .btn svg{width:15px;height:15px}
+
+@media (max-width:800px),(max-height:500px) and (pointer:coarse){
+  body{font-size:15px}
+  .brand span{display:none}
+  main,main.phone-stock{padding:8px 8px calc(84px + env(safe-area-inset-bottom))}
+  .bottomnav a{min-height:50px;font-size:.7rem}.bottomnav svg{width:20px;height:20px}
+  .btn,.btn.small{min-height:44px}
+  .controls{gap:8px}
+  .monthsel select{min-height:44px;font-size:16px}
+  .savebar,.savebar.pending{width:100%}
+  .savebar #saveStatus{flex:none;flex-basis:auto;min-width:46px;font-size:.75rem}
+  .savebar .btn{flex:1}
+  .savebar.pending{position:sticky;top:47px;z-index:15;background:var(--bg);padding:5px 0}
+  .savebar:not(.pending) #discardBtn{display:none}
+  .controls{display:contents}
+  .monthsel{display:flex;width:100%;margin-bottom:8px}
+  .savebar{margin-bottom:8px!important}
+  .tools{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:6px;scrollbar-width:none;padding-bottom:2px}
+  .tools::-webkit-scrollbar{display:none}
+  .tool{flex:none;flex-direction:row;min-height:44px;padding:6px 12px;font-size:.76rem;white-space:nowrap}
+  .viewswitch{max-width:none}.viewswitch button{min-height:44px}
+  .phone-stock .register .datecol{min-width:108px;font-size:.78rem;padding-left:0!important;padding-right:5px!important}.phone-stock .datewrap{gap:0}
+  .phone-stock .register .bin{width:32px;height:42px}
+  .sumcard .value{font-size:1.1rem}
+  .hero .value{font-size:1.7rem}
+  .pick{grid-template-columns:52px 1fr 1fr}
+}
+
+/* ---------- change date ---------- */
+.register .datebtn{display:inline-flex;align-items:center;gap:5px;padding:6px 2px;font-weight:600}
+.register .datebtn svg{width:12px;height:12px;opacity:.55}
+.register .datebtn:hover span{text-decoration:underline}
+.register .datecol.isnew .datebtn span{color:#9a5b17}
+.changedate{grid-column:1/-1;order:5}
+.datebar .changedate{min-height:40px}
+@media (max-width:800px),(max-height:500px) and (pointer:coarse){
+  .phone-stock .register .datebtn{min-height:42px;gap:3px;padding:0}
+  .phone-stock .register .datebtn svg{width:10px;height:10px}
+}
+
 @media print{header,.bottomnav,#toast{display:none}}

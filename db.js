@@ -142,6 +142,75 @@
     guard(s, s.qualities, s.entries.concat(list.map(r => r.entry)), 'restore');
     return { ops: list.flatMap(r => [['put', 'entries', r.entry], ['del', 'trash', r.id]]) };
   });
+  /* Delete chosen values. picks: [{date, qualityId, fields:['in','out']}].
+     A whole entry moves to Deleted Records as it is. If only IN or only OUT is chosen,
+     that value alone moves there and the other stays. Returns what is needed for an exact Undo. */
+  const deleteValues = (picks, removeRowDate) => mutate(s => {
+    const now = Date.now(), ops = [], originals = [], trashIds = [], kept = [], gone = new Set(), changed = [];
+    for (const p of picks) {
+      const list = s.entries.filter(e => e.date === p.date && e.qualityId === p.qualityId);
+      const q = s.qualities.find(x => x.id === p.qualityId);
+      for (const e of list) {
+        const takeIn = p.fields.includes('in') ? e.inQty : 0, takeOut = p.fields.includes('out') ? e.outQty : 0;
+        if (!takeIn && !takeOut) continue;
+        originals.push(e); gone.add(e.id);
+        const whole = takeIn === e.inQty && takeOut === e.outQty;
+        const part = whole ? e : Object.assign({}, e, { id: uid(), inQty: takeIn, outQty: takeOut, remarks: '' });
+        trashIds.push(part.id);
+        ops.push(['put', 'trash', { id: part.id, entry: part, qualityName: q.name, deletedAt: now }]);
+        if (whole) ops.push(['del', 'entries', e.id]);
+        else {
+          const rest = Object.assign({}, e, { inQty: e.inQty - takeIn, outQty: e.outQty - takeOut, updatedAt: now });
+          changed.push(rest); kept.push(rest.id); ops.push(['put', 'entries', rest]);
+        }
+      }
+    }
+    const next = s.entries.filter(e => !gone.has(e.id)).concat(changed);
+    guard(s, s.qualities, next, 'delete');
+    const oldDates = s.meta.dates || [];
+    let dates = [...new Set(oldDates.concat(originals.map(e => e.date)))];
+    if (removeRowDate && !next.some(e => e.date === removeRowDate)) dates = dates.filter(d => d !== removeRowDate);
+    ops.push(['put', 'meta', { key: 'dates', value: dates.sort() }]);
+    return { ops, result: { originals, trashIds, kept, at: now, date: removeRowDate || null } };
+  });
+  const undoDelete = t => mutate(s => {
+    if (!t.trashIds.every(id => s.trash.some(r => r.id === id)) || !t.kept.every(id => s.entries.some(e => e.id === id && e.updatedAt === t.at)) ||
+        t.originals.some(o => !t.kept.includes(o.id) && s.entries.some(e => e.id === o.id))) fail('These records have changed since the deletion. Use Deleted Records to restore them.');
+    const ids = new Set(t.originals.map(e => e.id));
+    guard(s, s.qualities, s.entries.filter(e => !ids.has(e.id)).concat(t.originals), 'undo');
+    const dates = [...new Set((s.meta.dates || []).concat(t.originals.map(e => e.date), t.date ? [t.date] : []))].sort();
+    return { ops: [...t.trashIds.map(id => ['del', 'trash', id]), ...t.originals.map(e => ['put', 'entries', e]), ['put', 'meta', { key: 'dates', value: dates }]] };
+  });
+
+  /* Change the date of a whole row. Entries keep their id, quantities and remarks.
+     `merge` must be true if the new date already has entries (they are kept side by side, never overwritten). */
+  const moveDate = (from, to, merge) => mutate(s => {
+    if (!C.validDate(to)) fail('Choose a valid date.');
+    if (to > C.localISO()) fail('The date cannot be in the future.');
+    if (to === from) fail('Choose a different date.');
+    const originals = s.entries.filter(e => e.date === from);
+    if (!merge && originals.length && s.entries.some(e => e.date === to)) fail('That date now has entries. Try Change date again.');
+    const at = Date.now();
+    const moved = originals.map(e => Object.assign({}, e, { date: to, updatedAt: at }));
+    const next = s.entries.filter(e => e.date !== from).concat(moved);
+    guard(s, s.qualities, next, 'change the date');
+    const old = s.meta.dates || [];
+    const dates = [...new Set(old.filter(d => d !== from).concat(to))].sort();
+    return {
+      ops: [...moved.map(e => ['put', 'entries', e]), ['put', 'meta', { key: 'dates', value: dates }]],
+      result: { from, to, at, originals, toHadRow: old.includes(to) }
+    };
+  });
+  const undoMove = t => mutate(s => {
+    const ids = new Set(t.originals.map(e => e.id));
+    if (!t.originals.every(o => s.entries.some(e => e.id === o.id && e.updatedAt === t.at))) fail('These entries have changed since the move. Use Change date again.');
+    const next = s.entries.filter(e => !ids.has(e.id)).concat(t.originals);
+    guard(s, s.qualities, next, 'undo');
+    let dates = [...new Set((s.meta.dates || []).concat(t.from))];
+    if (!t.toHadRow && !next.some(e => e.date === t.to)) dates = dates.filter(d => d !== t.to);
+    return { ops: [...t.originals.map(e => ['put', 'entries', e]), ['put', 'meta', { key: 'dates', value: dates.sort() }]] };
+  });
+
   const removeDate = date => mutate(s => {
     if (s.entries.some(e => e.date === date)) fail('This date still has stock entries.');
     return { ops: [['put', 'meta', { key: 'dates', value: (s.meta.dates || []).filter(d => d !== date) }]] };
@@ -271,5 +340,5 @@
     ]) };
   });
 
-  g.DB = { deleteEntries, restoreEntries, removeDate, saveBatch, open, readAll, commit, uid, saveEntry, deleteEntry, restoreEntry, purge, saveQuality, setMeta, saveNote, deleteNote, makeBackup, parseBackup, restoreBackup, undoRestore };
+  g.DB = { moveDate, undoMove, deleteValues, undoDelete, deleteEntries, restoreEntries, removeDate, saveBatch, open, readAll, commit, uid, saveEntry, deleteEntry, restoreEntry, purge, saveQuality, setMeta, saveNote, deleteNote, makeBackup, parseBackup, restoreBackup, undoRestore };
 })(window);
